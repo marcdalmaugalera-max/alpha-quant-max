@@ -1,9 +1,11 @@
 """
-Motor Warren Buffett v2.1
-- FIX: KeyError 'use_de' en sectores no-financieros
-- Sin float('inf') (usa 999.0 como sentinel)
-- _get_thresholds() garantiza todos los campos
-- Sanitización para st.cache_data
+Motor Warren Buffett v2.2 — Coeficientes Graham Ampliados
+- Graham Number Clásico: sqrt(22.5 * EPS * BVPS)
+- Fórmula Intrínseca Revisada de Graham (1974): EPS * (8.5 + 2g) * 4.4 / Y_AAA
+- Coeficiente Multiplicativo de Graham: PER * P/B <= 22.5
+- Coeficiente de Liquidez Defensiva: Current Ratio >= 1.5x
+- Earnings Yield Graham vs. Bono Corporativo AAA (1/PER vs Y_AAA)
+- Sanitización completa para st.cache_data
 """
 
 from data_layer import safe_float, normalize_dividend_yield, fetch_info_raw
@@ -228,6 +230,7 @@ def _extract_metrics(info, rf):
     m["total_equity"] = _safe_pos(info.get("totalStockholderEquity"))
     m["total_cash"] = safe_float(info.get("totalCash"))
     m["ebitda"] = _safe_pos(info.get("ebitda"))
+    m["current_ratio"] = _safe_pos(info.get("currentRatio"))
 
     m["pe"] = _safe_pos(info.get("trailingPE"))
     m["pb"] = _safe_pos(info.get("priceToBook"))
@@ -279,6 +282,9 @@ def _extract_metrics(info, rf):
                       if m["price"] > 0 else None)
 
     m["wacc"] = _calculate_wacc(rf, m["beta"])
+
+    # --- COEFICIENTES Y FÓRMULAS DE BENJAMIN GRAHAM ---
+    # 1. Graham Number Clásico: sqrt(22.5 * EPS * BVPS)
     m["graham"] = None
     m["graham_margin"] = None
     if (m["eps"] and m["eps"] > 0 and m["bvps"] and m["bvps"] > 0
@@ -286,6 +292,38 @@ def _extract_metrics(info, rf):
         m["graham"] = (22.5 * m["eps"] * m["bvps"]) ** 0.5
         if m["graham"] > 0:
             m["graham_margin"] = (m["graham"] - m["price"]) / m["graham"]
+
+    # 2. Fórmula Intrínseca Revisada de Graham (1974):
+    #    V = EPS * (8.5 + 2g) * 4.4 / Y_AAA
+    eg_raw = _safe_ratio(info.get("earningsGrowth"))
+    rg_raw = _safe_ratio(info.get("revenueGrowth"))
+    if eg_raw is not None:
+        g_annual = max(0.0, min(eg_raw, 0.15))
+    elif rg_raw is not None:
+        g_annual = max(0.0, min(rg_raw, 0.15))
+    elif m["roe"] is not None and m["roe"] > 0:
+        g_annual = max(0.03, min(m["roe"] * 0.50, 0.12))
+    else:
+        g_annual = 0.05
+
+    m["graham_growth_pct"] = g_annual * 100.0
+    m["aaa_yield"] = max((rf + 0.01) * 100.0, 3.5)
+
+    m["graham_intrinsic"] = None
+    m["graham_intrinsic_margin"] = None
+    if m["eps"] and m["eps"] > 0 and m["price"] > 0:
+        v_graham = (m["eps"] * (8.5 + 2.0 * m["graham_growth_pct"]) * 4.4) / m["aaa_yield"]
+        if v_graham > 0:
+            m["graham_intrinsic"] = v_graham
+            m["graham_intrinsic_margin"] = (v_graham - m["price"]) / v_graham
+
+    # 3. Coeficiente Multiplicativo de Graham: PER * P/B <= 22.5
+    m["graham_product"] = None
+    if m["pe"] and m["pe"] > 0 and m["pb"] and m["pb"] > 0:
+        m["graham_product"] = m["pe"] * m["pb"]
+
+    # 4. Earnings Yield de Graham (1 / PER) vs. Bono AAA
+    m["earnings_yield"] = (1.0 / m["pe"]) if (m["pe"] and m["pe"] > 0) else None
 
     return m
 
@@ -663,92 +701,107 @@ def _score_safety(m, sector):
 
 
 def _score_valuation(m, sector):
-    th = _get_thresholds(sector)
     details = []
     score = 0
     max_pts = 0
 
-    max_pts += 10
-    if m["graham_margin"] is not None:
-        gm = m["graham_margin"]
-        if gm >= 0.50:
-            score += 10
-            details.append(("Margen seguridad", f"+{gm*100:.1f}%",
-                            "val-good", "Cotiza 50%+ bajo Graham Number."))
-        elif gm >= 0.25:
+    # 1. Margen de seguridad Graham (8 pts): combina Graham Number + Fórmula Revisada 1974
+    max_pts += 8
+    margins = [x for x in (m["graham_margin"], m["graham_intrinsic_margin"]) if x is not None]
+    if margins:
+        best_gm = max(margins)
+        disp_gm = m["graham_margin"] if m["graham_margin"] is not None else best_gm
+        if best_gm >= 0.40:
             score += 8
-            details.append(("Margen seguridad", f"+{gm*100:.1f}%",
-                            "val-good", "Margen amplio (>25%)."))
-        elif gm >= 0.10:
-            score += 5
-            details.append(("Margen seguridad", f"+{gm*100:.1f}%",
-                            "val-warn", "Margen modesto."))
-        elif gm >= 0:
-            score += 2
-            details.append(("Margen seguridad", f"+{gm*100:.1f}%",
-                            "val-warn", "Precio justo."))
+            details.append(("Margen seguridad Graham", f"{disp_gm*100:+.1f}%",
+                            "val-good", "Amplio margen bajo valoración Graham."))
+        elif best_gm >= 0.20:
+            score += 6
+            details.append(("Margen seguridad Graham", f"{disp_gm*100:+.1f}%",
+                            "val-good", "Margen de seguridad sólido (>20%)."))
+        elif best_gm >= 0:
+            score += 4
+            details.append(("Margen seguridad Graham", f"{disp_gm*100:+.1f}%",
+                            "val-warn", "Cotiza cerca de su valor Graham."))
         else:
-            details.append(("Margen seguridad", f"{gm*100:.1f}%",
-                            "val-bad", "Sobre Graham Number."))
+            details.append(("Margen seguridad Graham", f"{disp_gm*100:+.1f}%",
+                            "val-bad", "Sobre valoración intrínseca Graham."))
     else:
-        score += 4
-        details.append(("Margen seguridad", "N/D", "val-warn", "Sin datos."))
+        score += 3.2
+        details.append(("Margen seguridad Graham", "N/D", "val-warn", "Sin datos."))
 
+    # 2. Coeficiente Graham Multiplicativo: PER * P/B <= 22.5 (5 pts)
     max_pts += 5
+    if m["graham_product"] is not None:
+        gp = m["graham_product"]
+        if gp <= 22.5:
+            score += 5
+            details.append(("Coef. Graham (PER×P/B)", f"{gp:.1f}",
+                            "val-good", "Cumple regla clásica de Graham (≤ 22.5)."))
+        elif gp <= 35.0:
+            score += 3
+            details.append(("Coef. Graham (PER×P/B)", f"{gp:.1f}",
+                            "val-warn", "Moderado (22.5 – 35.0)."))
+        elif gp <= 55.0:
+            score += 1
+            details.append(("Coef. Graham (PER×P/B)", f"{gp:.1f}",
+                            "val-warn", "Exigente (> 35)."))
+        else:
+            details.append(("Coef. Graham (PER×P/B)", f"{gp:.1f}",
+                            "val-bad", "Muy elevado (> 55)."))
+    else:
+        score += 2.0
+        details.append(("Coef. Graham (PER×P/B)", "N/D", "val-warn", "Sin datos."))
+
+    # 3. PER (4 pts)
+    max_pts += 4
     if m["pe"] is not None and m["pe"] > 0:
         if m["pe"] < 12:
-            score += 5
-            details.append(("PER", f"{m['pe']:.1f}x", "val-good",
-                            "Muy atractivo."))
-        elif m["pe"] < 18:
             score += 4
-            details.append(("PER", f"{m['pe']:.1f}x", "val-good",
-                            "Razonable."))
+            details.append(("PER", f"{m['pe']:.1f}x", "val-good", "Muy atractivo."))
+        elif m["pe"] < 18:
+            score += 3
+            details.append(("PER", f"{m['pe']:.1f}x", "val-good", "Razonable."))
         elif m["pe"] < 25:
             score += 2
-            details.append(("PER", f"{m['pe']:.1f}x", "val-warn",
-                            "Exigente."))
+            details.append(("PER", f"{m['pe']:.1f}x", "val-warn", "Exigente."))
         elif m["pe"] < 35:
             score += 1
-            details.append(("PER", f"{m['pe']:.1f}x", "val-warn",
-                            "Alto."))
+            details.append(("PER", f"{m['pe']:.1f}x", "val-warn", "Alto."))
         else:
-            details.append(("PER", f"{m['pe']:.1f}x", "val-bad",
-                            "Muy alto."))
+            details.append(("PER", f"{m['pe']:.1f}x", "val-bad", "Muy alto."))
     else:
-        score += 2
+        score += 1.6
         details.append(("PER", "N/D", "val-warn", "Sin datos."))
 
-    max_pts += 5
+    # 4. P/FCF (4 pts)
+    max_pts += 4
     if m["fcf_yield"] is not None and m["fcf_yield"] > 0:
         p_fcf = 1.0 / m["fcf_yield"]
         if p_fcf < 15:
-            score += 5
-            details.append(("P/FCF", f"{p_fcf:.1f}x", "val-good",
-                            "Excelente."))
+            score += 4
+            details.append(("P/FCF", f"{p_fcf:.1f}x", "val-good", "Excelente."))
         elif p_fcf < 25:
             score += 3
-            details.append(("P/FCF", f"{p_fcf:.1f}x", "val-warn",
-                            "Razonable."))
+            details.append(("P/FCF", f"{p_fcf:.1f}x", "val-warn", "Razonable."))
         elif p_fcf < 40:
             score += 1
-            details.append(("P/FCF", f"{p_fcf:.1f}x", "val-warn",
-                            "Elevado."))
+            details.append(("P/FCF", f"{p_fcf:.1f}x", "val-warn", "Elevado."))
         else:
-            details.append(("P/FCF", f"{p_fcf:.1f}x", "val-bad",
-                            "Muy caro."))
+            details.append(("P/FCF", f"{p_fcf:.1f}x", "val-bad", "Muy caro."))
     else:
-        score += 2
+        score += 1.6
         details.append(("P/FCF", "N/D", "val-warn", "Sin datos."))
 
-    max_pts += 5
+    # 5. P/B (4 pts)
+    max_pts += 4
     if m["pb"] is not None and m["pb"] > 0:
         if m["pb"] < 1.5:
-            score += 5
+            score += 4
             details.append(("P/B", f"{m['pb']:.2f}x", "val-good",
                             "Cerca o bajo valor contable."))
         elif m["pb"] < 3.0:
-            score += 3
+            score += 2
             details.append(("P/B", f"{m['pb']:.2f}x", "val-warn",
                             "Prima sobre contable."))
         elif m["pb"] < 5.0:
@@ -759,7 +812,7 @@ def _score_valuation(m, sector):
             details.append(("P/B", f"{m['pb']:.2f}x", "val-bad",
                             "Prima excesiva."))
     else:
-        score += 2
+        score += 1.6
         details.append(("P/B", "N/D", "val-warn", "Sin datos."))
 
     return round(score), max_pts, details
@@ -793,6 +846,11 @@ def _buffett_checklist(m):
                        "value": f"{m['de']:.2f}x",
                        "pass": bool(m["de"] < thr), "weight": 8})
 
+    if not is_bank and m["current_ratio"] is not None:
+        checks.append({"criterion": "Liquidez Graham (Current Ratio ≥ 1.5x)",
+                       "value": f"{m['current_ratio']:.2f}x",
+                       "pass": bool(m["current_ratio"] >= 1.5), "weight": 7})
+
     if not is_bank and m["interest_coverage"] is not None:
         ic = m["interest_coverage"]
         if ic >= INFINITE_COVERAGE:
@@ -820,11 +878,21 @@ def _buffett_checklist(m):
                        "value": f"{m['capex_ni']*100:.0f}%",
                        "pass": bool(m["capex_ni"] < 0.50), "weight": 6})
 
+    if m["graham_product"] is not None:
+        checks.append({"criterion": "Coeficiente Graham (PER × P/B ≤ 22.5)",
+                       "value": f"{m['graham_product']:.1f}",
+                       "pass": bool(m["graham_product"] <= 22.5), "weight": 10})
+
+    if m["graham_intrinsic_margin"] is not None:
+        checks.append({"criterion": "Precio < Valor Intrínseco Graham (1974)",
+                       "value": f"{m['graham_intrinsic_margin']*100:+.1f}%",
+                       "pass": bool(m["graham_intrinsic_margin"] > 0), "weight": 10})
+
     if m["graham_margin"] is not None:
-        checks.append({"criterion": "Precio < Graham Number",
+        checks.append({"criterion": "Precio < Graham Number (22.5)",
                        "value": f"{m['graham_margin']*100:+.1f}%",
                        "pass": bool(m["graham_margin"] > 0), "weight": 10})
-        checks.append({"criterion": "Margen seguridad > 25%",
+        checks.append({"criterion": "Margen seguridad Graham > 25%",
                        "value": f"{m['graham_margin']*100:+.1f}%",
                        "pass": bool(m["graham_margin"] > 0.25), "weight": 10})
 
@@ -914,7 +982,7 @@ def buffett_analyze(ticker, info, rf=0.04):
              "Deuda, cobertura de intereses, FCF y beta."),
             ("Valoración", f"{v_score}/{v_max}",
              _cls(v_score/v_max if v_max else 0),
-             "Graham margin, PER, P/FCF y P/B."),
+             "Coeficientes Graham, PER, P/FCF y P/B."),
         ]
 
         checklist = _buffett_checklist(m)
@@ -956,9 +1024,12 @@ def buffett_analyze(ticker, info, rf=0.04):
             "gross_margin": round(m["gross_margin"]*100, 2) if m["gross_margin"] is not None else None,
             "fcf_margin": round(m["fcf_margin"]*100, 2) if m["fcf_margin"] is not None else None,
             "de": round(m["de"], 2) if m["de"] is not None else None,
+            "current_ratio": round(m["current_ratio"], 2) if m["current_ratio"] is not None else None,
             "interest_coverage": ic_val,
             "pe": round(m["pe"], 2) if m["pe"] is not None else None,
             "pb": round(m["pb"], 2) if m["pb"] is not None else None,
+            "graham_product": round(m["graham_product"], 2) if m["graham_product"] is not None else None,
+            "earnings_yield_pct": round(m["earnings_yield"]*100, 2) if m["earnings_yield"] is not None else None,
             "fcf_yield_pct": round(m["fcf_yield"]*100, 2) if m["fcf_yield"] is not None else None,
             "div_yield_pct": round(m["div_yield"]*100, 2) if m["div_yield"] is not None else None,
             "beta": round(m["beta"], 2) if m["beta"] is not None else None,
@@ -973,6 +1044,13 @@ def buffett_analyze(ticker, info, rf=0.04):
             "Graham": {
                 "graham_number": round(m["graham"], 2) if m["graham"] else None,
                 "margin_of_safety_pct": round(m["graham_margin"]*100, 1) if m["graham_margin"] is not None else None,
+                "graham_intrinsic": round(m["graham_intrinsic"], 2) if m["graham_intrinsic"] else None,
+                "intrinsic_margin_pct": round(m["graham_intrinsic_margin"]*100, 1) if m["graham_intrinsic_margin"] is not None else None,
+                "graham_product": round(m["graham_product"], 2) if m["graham_product"] is not None else None,
+                "current_ratio": round(m["current_ratio"], 2) if m["current_ratio"] is not None else None,
+                "earnings_yield_pct": round(m["earnings_yield"]*100, 2) if m["earnings_yield"] is not None else None,
+                "aaa_yield_pct": round(m["aaa_yield"], 2),
+                "growth_used_pct": round(m["graham_growth_pct"], 1),
                 "price": round(m["price"], 2) if m["price"] else None,
             },
             "Raw": raw, "Checklist": checklist,

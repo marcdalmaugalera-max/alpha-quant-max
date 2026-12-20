@@ -6,6 +6,7 @@ import numpy as np
 import streamlit as st
 import plotly.express as px
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
 from config import CONFIG
 from i18n import t
@@ -13,7 +14,7 @@ from data_layer import (
     fetch_risk_free_rate, fetch_history_raw, fetch_info_raw,
     data_freshness, safe_float,
 )
-from analytics import analyze_asset, technical_momentum
+from analytics import analyze_asset, technical_momentum, monte_carlo_simulation
 from buffett_engine import buffett_analyze
 import persistence as store
 
@@ -21,7 +22,7 @@ import persistence as store
 st.set_page_config(
     page_title="Alpha Quant",
     layout="wide",
-    page_icon="∞",
+    page_icon="◈",
     initial_sidebar_state="collapsed",
 )
 
@@ -55,9 +56,9 @@ html, body, [class*="css"], .stApp, button, input, textarea, select,
 .stApp { background: #FFFFFF !important; color: #1D1D1F !important; }
 .block-container { padding: 1.75rem 2.5rem 5rem !important; max-width: 1200px !important; }
 
-.aq-logo { display: flex; align-items: center; gap: 12px; }
-.aq-logo-mark { width: 42px; height: 42px; flex-shrink: 0;
-                filter: drop-shadow(0 2px 6px rgba(0,0,0,0.12)); }
+.aq-logo { display: flex; align-items: center; gap: 13px; }
+.aq-logo-mark { width: 44px; height: 44px; flex-shrink: 0;
+                filter: drop-shadow(0 4px 10px rgba(0,0,0,0.14)); }
 .aq-logo-mark svg { width: 100%; height: 100%; display: block; }
 .aq-logo-text { display: flex; flex-direction: column; justify-content: center; gap: 3px; }
 .aq-logo-name { font-size: 18px; font-weight: 700; color: #1D1D1F;
@@ -207,6 +208,36 @@ p, span, div, label { color: #1D1D1F; }
 .aq-graham-row:last-child { border-bottom: none; }
 .aq-graham-label { color: #6E6E73; font-weight: 500; }
 .aq-graham-val { color: #1D1D1F; font-weight: 700; font-feature-settings: "tnum" 1; }
+
+.aq-mc-hero { background: linear-gradient(135deg, #FFFFFF 0%, #F4FBF6 100%);
+    border: 1px solid rgba(27,122,44,0.12); border-radius: 22px;
+    padding: 26px 28px; margin: 12px 0 18px 0;
+    box-shadow: 0 2px 14px rgba(0,0,0,0.03); }
+.aq-mc-kicker { font-size: 11px; color: #86868B; font-weight: 600;
+    text-transform: uppercase; letter-spacing: 1.3px; margin-bottom: 6px; }
+.aq-mc-prob { font-size: 48px; font-weight: 800; letter-spacing: -2px;
+    line-height: 1; font-feature-settings: "tnum" 1; }
+.aq-mc-sub { font-size: 13px; color: #6E6E73; margin-top: 8px; line-height: 1.45; }
+.aq-mc-stats { display: grid; grid-template-columns: repeat(3, minmax(110px, 1fr));
+    gap: 14px; margin-top: 4px; }
+.aq-mc-stat-lbl { font-size: 10px; color: #86868B; font-weight: 600;
+    text-transform: uppercase; letter-spacing: 1px; margin-bottom: 4px; }
+.aq-mc-stat-val { font-size: 19px; font-weight: 700; color: #1D1D1F;
+    letter-spacing: -0.5px; font-feature-settings: "tnum" 1; }
+.aq-mc-stat-meta { font-size: 12px; color: #6E6E73; margin-top: 2px;
+    font-feature-settings: "tnum" 1; }
+.aq-mc-target { background: #FBFBFD; border: 1px solid rgba(0,0,0,0.06);
+    border-radius: 16px; padding: 16px 20px; margin-bottom: 18px; }
+.aq-mc-target-row { display: flex; justify-content: space-between;
+    align-items: center; gap: 12px; flex-wrap: wrap; }
+.aq-mc-card { background: #FFFFFF; border: 1px solid rgba(0,0,0,0.06);
+    border-radius: 16px; padding: 16px 18px; margin-bottom: 10px; }
+.aq-mc-row { display: flex; justify-content: space-between; align-items: center;
+    padding: 9px 0; border-bottom: 1px solid rgba(0,0,0,0.04); }
+.aq-mc-row:last-child { border-bottom: none; }
+.aq-mc-bar-bg { flex: 1; height: 7px; background: #EFEFF4; border-radius: 100px;
+    margin: 0 14px; overflow: hidden; }
+.aq-mc-bar-fill { height: 100%; border-radius: 100px; }
 
 .aq-conclusion { background: #FBFBFD; border-radius: 18px; padding: 22px 26px;
     font-size: 15px; line-height: 1.6; color: #1D1D1F; text-align: center;
@@ -358,14 +389,26 @@ def cached_analyze(ticker, rf_rounded):
 
 
 @st.cache_data(ttl=CONFIG.CACHE_HISTORY_TTL, show_spinner=False)
-def cached_history(ticker, period="1y"):
-    return fetch_history_raw(ticker, period)
+def cached_history(ticker, period="1y", interval="1d"):
+    return fetch_history_raw(ticker, period, interval=interval)
 
 
 @st.cache_data(ttl=CONFIG.CACHE_ANALYSIS_TTL, show_spinner=False)
 def cached_buffett(ticker, rf_rounded):
     info = fetch_info_raw(ticker)
     return buffett_analyze(ticker, info, rf_rounded)
+
+
+@st.cache_data(ttl=CONFIG.CACHE_HISTORY_TTL, show_spinner=False)
+def cached_montecarlo(ticker, current_price, days, n_sims, drift_mode, rf_rounded):
+    return monte_carlo_simulation(
+        ticker,
+        current_price=current_price,
+        days=days,
+        n_sims=n_sims,
+        drift_mode=drift_mode,
+        rf=rf_rounded,
+    )
 
 
 STATUS_COLORS = {"GREEN": "#34C759", "BLUE": "#007AFF",
@@ -527,24 +570,182 @@ def render_ta(ta):
     st.markdown(f'<div class="aq-ta-grid">{cells}</div>', unsafe_allow_html=True)
 
 
-def render_price_chart(ticker, period="1y"):
-    hist = cached_history(ticker, period)
-    if hist.empty:
+def render_price_chart(ticker, period_key="1A", symbol="$"):
+    """Render an interactive price + moving averages + RSI(14) chart across 1S–10A."""
+    key_norm = {
+        "1S": "1S", "1M": "1M", "3M": "3M", "6M": "6M",
+        "1A": "1A", "2A": "2A", "5A": "5A", "10A": "10A",
+        "5d": "1S", "1mo": "1M", "3mo": "3M", "6mo": "6M",
+        "1y": "1A", "2y": "2A", "5y": "5A", "10y": "10A",
+    }.get(period_key, "1A")
+
+    is_intraday = False
+    if key_norm == "1S":
+        hist_full = cached_history(ticker, "1mo", "1h")
+        if not hist_full.empty and len(hist_full) >= 20:
+            is_intraday = True
+            cutoff_days = 7
+        else:
+            hist_full = cached_history(ticker, "6mo", "1d")
+            cutoff_days = 10
+    else:
+        fetch_cfg = {
+            "1M": ("1y", 30),
+            "3M": ("1y", 90),
+            "6M": ("2y", 180),
+            "1A": ("2y", 365),
+            "2A": ("5y", 730),
+            "5A": ("10y", 1825),
+            "10A": ("10y", None),
+        }
+        fetch_period, cutoff_days = fetch_cfg[key_norm]
+        hist_full = cached_history(ticker, fetch_period, "1d")
+
+    if hist_full.empty or "Close" not in hist_full.columns:
+        st.info("Sin datos de precio para la temporalidad seleccionada.")
+        return
+
+    df = hist_full[["Close"]].dropna().copy()
+    if df.empty:
         st.info("Sin datos de precio.")
         return
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(
-        x=hist.index, y=hist["Close"], mode="lines",
-        line=dict(color="#34C759", width=2.5, shape="spline", smoothing=0.4),
-        fill="tozeroy", fillcolor="rgba(52,199,89,0.08)",
-        hovertemplate="<b>%{x|%d %b %Y}</b><br>$%{y:.2f}<extra></extra>",
-    ))
-    if len(hist) >= 50:
-        fig.add_trace(go.Scatter(
-            x=hist.index, y=hist["Close"].rolling(50).mean(), mode="lines",
-            line=dict(color="rgba(0,0,0,0.15)", width=1.5), hoverinfo="skip",
-        ))
-    apply_plotly_style(fig, height=340)
+
+    close = df["Close"]
+    delta = close.diff()
+    gain = delta.where(delta > 0, 0.0).rolling(14).mean()
+    loss = (-delta.where(delta < 0, 0.0)).rolling(14).mean()
+    rs = gain / loss.replace(0, np.nan)
+    rsi = 100.0 - (100.0 / (1.0 + rs))
+    rsi = rsi.where(loss != 0, 100.0).where((gain != 0) | (loss != 0), 50.0)
+    df["RSI"] = rsi
+
+    if is_intraday:
+        df["MA_FAST"] = close.rolling(20).mean()
+        ma_fast_label = "SMA 20 (1h)"
+        df["MA_SLOW"] = np.nan
+    else:
+        df["MA_FAST"] = close.rolling(50).mean()
+        ma_fast_label = "SMA 50"
+        df["MA_SLOW"] = close.rolling(200).mean()
+
+    if cutoff_days is not None and len(df) > 1:
+        cutoff_dt = df.index.max() - pd.Timedelta(days=cutoff_days)
+        sliced = df[df.index >= cutoff_dt]
+        if len(sliced) >= 2:
+            df = sliced
+
+    start_p = float(df["Close"].iloc[0])
+    end_p = float(df["Close"].iloc[-1])
+    chg_pct = ((end_p / start_p) - 1.0) * 100.0 if start_p > 0 else 0.0
+    is_up = chg_pct >= 0
+    line_col = "#1B7A2C" if is_up else "#C7211F"
+    fill_col = "rgba(52,199,89,0.10)" if is_up else "rgba(255,59,48,0.09)"
+
+    last_rsi = df["RSI"].dropna().iloc[-1] if not df["RSI"].dropna().empty else None
+    if last_rsi is not None:
+        if last_rsi >= 70:
+            rsi_tag, rsi_col = f"RSI(14) {last_rsi:.1f} · Sobrecompra", "#C7211F"
+        elif last_rsi <= 30:
+            rsi_tag, rsi_col = f"RSI(14) {last_rsi:.1f} · Sobreventa", "#1B7A2C"
+        else:
+            rsi_tag, rsi_col = f"RSI(14) {last_rsi:.1f} · Neutral", "#5856D6"
+    else:
+        rsi_tag, rsi_col = "RSI(14) N/D", "#86868B"
+
+    st.markdown(
+        f'<div style="display:flex;justify-content:space-between;align-items:center;'
+        f'flex-wrap:wrap;gap:10px;margin:4px 0 6px 0;">'
+        f'<span style="font-size:13px;font-weight:700;color:{line_col};'
+        f'font-feature-settings:\'tnum\' 1;">'
+        f'Variación {key_norm}: {chg_pct:+.2f}% '
+        f'<span style="color:#86868B;font-weight:500;">'
+        f'({symbol}{start_p:,.2f} → {symbol}{end_p:,.2f})</span></span>'
+        f'<span style="font-size:12px;font-weight:700;color:{rsi_col};'
+        f'background:#F5F5F7;padding:5px 12px;border-radius:100px;'
+        f'font-feature-settings:\'tnum\' 1;">{rsi_tag}</span>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+    date_fmt = "%d %b %H:%M" if is_intraday else "%d %b %Y"
+    fig = make_subplots(
+        rows=2, cols=1, shared_xaxes=True,
+        vertical_spacing=0.07, row_heights=[0.68, 0.32],
+    )
+
+    fig.add_trace(
+        go.Scatter(
+            x=df.index, y=df["Close"], mode="lines", name="Precio",
+            line=dict(color=line_col, width=2.2),
+            fill="tozeroy", fillcolor=fill_col,
+            hovertemplate=f"<b>%{{x|{date_fmt}}}</b><br>Precio: {symbol}%{{y:,.2f}}<extra></extra>",
+        ),
+        row=1, col=1,
+    )
+
+    if df["MA_FAST"].notna().sum() >= 2:
+        fig.add_trace(
+            go.Scatter(
+                x=df.index, y=df["MA_FAST"], mode="lines", name=ma_fast_label,
+                line=dict(color="#FF9500", width=1.4),
+                hovertemplate=f"{ma_fast_label}: {symbol}%{{y:,.2f}}<extra></extra>",
+            ),
+            row=1, col=1,
+        )
+
+    if df["MA_SLOW"].notna().sum() >= 2:
+        fig.add_trace(
+            go.Scatter(
+                x=df.index, y=df["MA_SLOW"], mode="lines", name="SMA 200",
+                line=dict(color="#007AFF", width=1.4, dash="dash"),
+                hovertemplate=f"SMA 200: {symbol}%{{y:,.2f}}<extra></extra>",
+            ),
+            row=1, col=1,
+        )
+
+    if df["RSI"].notna().sum() >= 2:
+        fig.add_trace(
+            go.Scatter(
+                x=df.index, y=df["RSI"], mode="lines", name="RSI (14)",
+                line=dict(color="#5856D6", width=1.9),
+                hovertemplate="RSI (14): %{y:.1f}<extra></extra>",
+            ),
+            row=2, col=1,
+        )
+
+    fig.add_hrect(y0=70, y1=100, fillcolor="rgba(255,59,48,0.06)",
+                  line_width=0, row=2, col=1)
+    fig.add_hrect(y0=0, y1=30, fillcolor="rgba(52,199,89,0.06)",
+                  line_width=0, row=2, col=1)
+    fig.add_hline(y=70, line_dash="dash", line_color="rgba(255,59,48,0.55)",
+                  line_width=1, row=2, col=1)
+    fig.add_hline(y=50, line_dash="dot", line_color="rgba(0,0,0,0.18)",
+                  line_width=1, row=2, col=1)
+    fig.add_hline(y=30, line_dash="dash", line_color="rgba(52,199,89,0.60)",
+                  line_width=1, row=2, col=1)
+
+    fig.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(family="-apple-system, SF Pro Display, Inter, sans-serif",
+                  color="#86868B", size=11),
+        height=470, margin=dict(l=8, r=8, t=10, b=8),
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1,
+                    font=dict(size=11, color="#6E6E73")),
+        hoverlabel=dict(bgcolor="#FFFFFF", bordercolor="rgba(0,0,0,0.08)",
+                        font=dict(color="#1D1D1F", family="Inter", size=12)),
+    )
+    fig.update_xaxes(showgrid=False, zeroline=False,
+                     tickfont=dict(color="#86868B", size=11))
+    fig.update_yaxes(tickprefix=symbol, showgrid=True, gridcolor="rgba(0,0,0,0.05)",
+                     zeroline=False, tickfont=dict(color="#86868B", size=11),
+                     row=1, col=1)
+    fig.update_yaxes(range=[0, 100], tickvals=[30, 50, 70],
+                     showgrid=True, gridcolor="rgba(0,0,0,0.05)",
+                     zeroline=False, title_text="RSI",
+                     title_font=dict(size=10, color="#86868B"),
+                     tickfont=dict(color="#86868B", size=10),
+                     row=2, col=1)
     st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
 
 
@@ -613,15 +814,111 @@ def render_buffett(bres):
     )
 
     moat = bres.get("MoatStrength", "None")
-    if moat != "None":
-        moat_label = {"Strong": "🟢 Foso Amplio (ROIC >> WACC)",
-                      "Weak": "🟡 Foso Débil (ROIC ≥ WACC)"}.get(moat, "")
-        moat_color = "#1B7A2C" if moat == "Strong" else "#B25000"
+    raw_moat = bres.get("Raw", {})
+    sector_moat = bres.get("Sector", "")
+    roic_v = raw_moat.get("roic")
+    wacc_v = raw_moat.get("wacc")
+    roe_v = raw_moat.get("roe")
+
+    moat_title = None
+    moat_badge = ""
+    moat_expl = ""
+    moat_color = "#86868B"
+    moat_bg = "#FFFFFF"
+
+    if sector_moat == "Financial Services" and roe_v is not None:
+        moat_badge = f"ROE {roe_v:.1f}%"
+        if moat == "Strong":
+            moat_color = "#1B7A2C"
+            moat_bg = "#F4FBF6"
+            moat_title = "🟢 Foso Económico Amplio (ROE ≥ 15%)"
+            moat_expl = (
+                f"En entidades financieras el foso se mide por la rentabilidad sobre fondos propios (ROE). "
+                f"Un ROE de {roe_v:.1f}% supera con holgura el umbral de calidad del 15%, reflejando "
+                f"escala de depósitos, disciplina de riesgo y ventaja competitiva duradera."
+            )
+        elif moat == "Weak":
+            moat_color = "#B25000"
+            moat_bg = "#FFFBF2"
+            moat_title = "🟡 Foso Económico Débil (ROE entre 10% y 15%)"
+            moat_expl = (
+                f"La entidad genera rentabilidad aceptable (ROE {roe_v:.1f}%), pero por debajo del 15% "
+                f"exigido para un foso amplio. Indica cierta estabilidad comercial sin un poder de "
+                f"mercado dominante frente a cambios en tipos de interés o morosidad."
+            )
+        else:
+            moat_color = "#C7211F"
+            moat_bg = "#FFF6F5"
+            moat_title = "🔴 Sin Foso Económico (ROE < 10%)"
+            moat_expl = (
+                f"El ROE actual ({roe_v:.1f}%) queda por debajo del 10%, lo que sugiere baja "
+                f"eficiencia de capital o presión competitiva en márgenes bancarios."
+            )
+    elif roic_v is not None and wacc_v is not None:
+        spread_v = roic_v - wacc_v
+        moat_badge = f"ROIC {roic_v:.1f}% vs WACC {wacc_v:.1f}% · Spread {spread_v:+.1f}%"
+        if moat == "Strong":
+            moat_color = "#1B7A2C"
+            moat_bg = "#F4FBF6"
+            moat_title = "🟢 Foso Económico Amplio (Ventaja Competitiva Sostenible)"
+            moat_expl = (
+                f"El retorno sobre el capital invertido (ROIC {roic_v:.1f}%) supera en {spread_v:+.1f} puntos "
+                f"porcentuales al coste del capital (WACC {wacc_v:.1f}%), rebasando el umbral Buffett de +5.0%. "
+                f"Señal de barreras de entrada sólidas (marca, red, costes de cambio o escala) capaces de "
+                f"proteger los beneficios a largo plazo."
+            )
+        elif moat == "Weak":
+            moat_color = "#B25000"
+            moat_bg = "#FFFBF2"
+            moat_title = "🟡 Foso Económico Débil (ROIC ≥ WACC, margen estrecho)"
+            moat_expl = (
+                f"La empresa sí crea valor económico porque su rentabilidad sobre el capital (ROIC {roic_v:.1f}%) "
+                f"es igual o superior a lo que le cuesta financiarse (WACC {wacc_v:.1f}%), pero el exceso de "
+                f"retorno es ajustado ({spread_v:+.1f}%, por debajo del +5.0% requerido para un foso amplio). "
+                f"Esto significa que tiene cierta ventaja operativa, aunque con menor colchón si arrecia la "
+                f"competencia o suben los costes de capital."
+            )
+        else:
+            moat_color = "#C7211F"
+            moat_bg = "#FFF6F5"
+            moat_title = "🔴 Sin Foso Económico (ROIC < WACC)"
+            moat_expl = (
+                f"El ROIC ({roic_v:.1f}%) es inferior al coste de capital WACC ({wacc_v:.1f}%), con un "
+                f"spread negativo de {spread_v:+.1f}%. En el marco de Buffett, no existe ventaja competitiva "
+                f"visible y cada euro reinvertido destruye valor relativo."
+            )
+    else:
+        moat_color = "#8B6914"
+        moat_bg = "#FFFEF8"
+        moat_title = "⚪ Foso Económico · ROIC no disponible"
+        if roe_v is not None and wacc_v is not None:
+            moat_badge = f"ROE {roe_v:.1f}% vs WACC {wacc_v:.1f}%"
+            moat_expl = (
+                f"Yahoo Finance no devolvió suficientes partidas de balance/impuestos para calcular el ROIC exacto "
+                f"y clasificar el foso frente al WACC ({wacc_v:.1f}%). Como referencia alternativa, el ROE actual es "
+                f"del {roe_v:.1f}%; el foso mide si la empresa logra rentabilidades muy superiores a su coste de capital "
+                f"(+5.0% o más para considerarse amplio)."
+            )
+        else:
+            moat_badge = "ROIC N/D"
+            moat_expl = (
+                "No hay datos suficientes de ROIC/ROE en Yahoo Finance para cuantificar el spread frente al coste "
+                "de capital (WACC). Buffett exige un retorno sostenido sobre el capital invertido claramente superior "
+                "al WACC (+5.0% o más para foso amplio)."
+            )
+
+    if moat_title:
         st.markdown(
-            f'<div style="background:#FFFFFF;border:1px solid rgba(139,105,20,0.15);'
-            f'border-radius:14px;padding:14px 18px;margin:16px 0;'
-            f'text-align:center;font-weight:600;color:{moat_color};font-size:14px;">'
-            f'{moat_label}</div>',
+            f'<div style="background:{moat_bg};border:1px solid rgba(139,105,20,0.14);'
+            f'border-left:3px solid {moat_color};border-radius:16px;padding:18px 20px;margin:16px 0;">'
+            f'<div style="display:flex;justify-content:space-between;align-items:center;'
+            f'flex-wrap:wrap;gap:8px;margin-bottom:8px;">'
+            f'<span style="font-weight:700;color:{moat_color};font-size:14px;">{moat_title}</span>'
+            f'<span style="font-size:12px;font-weight:700;color:#4A3410;background:rgba(139,105,20,0.10);'
+            f'padding:4px 10px;border-radius:100px;font-feature-settings:\'tnum\' 1;">{moat_badge}</span>'
+            f'</div>'
+            f'<div style="font-size:13px;color:#4A3410;line-height:1.55;">{moat_expl}</div>'
+            f'</div>',
             unsafe_allow_html=True,
         )
 
@@ -682,26 +979,91 @@ def render_buffett(bres):
             )
 
     graham = bres.get("Graham", {})
-    if graham.get("graham_number") and graham.get("price"):
-        margin = graham.get("margin_of_safety_pct", 0) or 0
-        margin_color = "#1B7A2C" if margin > 0 else "#C7211F"
-        margin_text = (f"+{margin}% infravalorada" if margin > 0
-                       else f"{margin}% sobrevalorada")
-        section_title("Margen de seguridad (Graham Number)")
-        st.markdown(
-            f'<div class="aq-graham-box">'
-            f'<div class="aq-graham-row">'
-            f'<span class="aq-graham-label">Graham Number</span>'
-            f'<span class="aq-graham-val">${graham["graham_number"]}</span>'
-            f'</div>'
+    if (graham.get("graham_number") or graham.get("graham_intrinsic") or graham.get("graham_product")) and graham.get("price"):
+        section_title("Margen de seguridad y Coeficientes Graham")
+        rows_html = []
+
+        if graham.get("graham_number"):
+            rows_html.append(
+                f'<div class="aq-graham-row">'
+                f'<span class="aq-graham-label">Graham Number (√22.5 × EPS × BVPS)</span>'
+                f'<span class="aq-graham-val">${graham["graham_number"]}</span>'
+                f'</div>'
+            )
+
+        if graham.get("graham_intrinsic"):
+            g_used = graham.get("growth_used_pct", 5.0)
+            rows_html.append(
+                f'<div class="aq-graham-row">'
+                f'<span class="aq-graham-label">Valor Intrínseco Graham 1974 (g={g_used}%)</span>'
+                f'<span class="aq-graham-val">${graham["graham_intrinsic"]}</span>'
+                f'</div>'
+            )
+
+        if graham.get("graham_product") is not None:
+            gp = graham["graham_product"]
+            gp_color = "#1B7A2C" if gp <= 22.5 else ("#B25000" if gp <= 35.0 else "#C7211F")
+            rows_html.append(
+                f'<div class="aq-graham-row">'
+                f'<span class="aq-graham-label">Coeficiente Graham (PER × P/B ≤ 22.5)</span>'
+                f'<span class="aq-graham-val" style="color:{gp_color};">{gp}x</span>'
+                f'</div>'
+            )
+
+        if graham.get("current_ratio") is not None:
+            cr = graham["current_ratio"]
+            cr_color = "#1B7A2C" if cr >= 1.5 else ("#B25000" if cr >= 1.0 else "#C7211F")
+            rows_html.append(
+                f'<div class="aq-graham-row">'
+                f'<span class="aq-graham-label">Liquidez Graham (Current Ratio ≥ 1.5x)</span>'
+                f'<span class="aq-graham-val" style="color:{cr_color};">{cr}x</span>'
+                f'</div>'
+            )
+
+        if graham.get("earnings_yield_pct") is not None:
+            ey = graham["earnings_yield_pct"]
+            aaa = graham.get("aaa_yield_pct", 4.4)
+            ey_color = "#1B7A2C" if ey >= aaa else "#C7211F"
+            rows_html.append(
+                f'<div class="aq-graham-row">'
+                f'<span class="aq-graham-label">Earnings Yield (1/PER) vs. Bono AAA</span>'
+                f'<span class="aq-graham-val" style="color:{ey_color};">{ey}% vs {aaa}%</span>'
+                f'</div>'
+            )
+
+        rows_html.append(
             f'<div class="aq-graham-row">'
             f'<span class="aq-graham-label">Precio actual</span>'
             f'<span class="aq-graham-val">${graham["price"]}</span>'
             f'</div>'
-            f'<div class="aq-graham-row">'
-            f'<span class="aq-graham-label">Margen de seguridad</span>'
-            f'<span class="aq-graham-val" style="color:{margin_color};">{margin_text}</span>'
-            f'</div></div>',
+        )
+
+        if graham.get("margin_of_safety_pct") is not None:
+            margin = graham["margin_of_safety_pct"]
+            margin_color = "#1B7A2C" if margin > 0 else "#C7211F"
+            margin_text = (f"+{margin}% infravalorada" if margin > 0
+                           else f"{margin}% sobrevalorada")
+            rows_html.append(
+                f'<div class="aq-graham-row">'
+                f'<span class="aq-graham-label">Margen de seguridad (Graham Number)</span>'
+                f'<span class="aq-graham-val" style="color:{margin_color};">{margin_text}</span>'
+                f'</div>'
+            )
+
+        if graham.get("intrinsic_margin_pct") is not None:
+            imargin = graham["intrinsic_margin_pct"]
+            imargin_color = "#1B7A2C" if imargin > 0 else "#C7211F"
+            imargin_text = (f"+{imargin}% infravalorada" if imargin > 0
+                            else f"{imargin}% sobrevalorada")
+            rows_html.append(
+                f'<div class="aq-graham-row">'
+                f'<span class="aq-graham-label">Margen de seguridad (Fórmula Graham 1974)</span>'
+                f'<span class="aq-graham-val" style="color:{imargin_color};">{imargin_text}</span>'
+                f'</div>'
+            )
+
+        st.markdown(
+            f'<div class="aq-graham-box">{"".join(rows_html)}</div>',
             unsafe_allow_html=True,
         )
 
@@ -728,6 +1090,12 @@ def render_buffett(bres):
         metrics.append(("PER", f'{raw["pe"]}x'))
     if raw.get("pb") is not None:
         metrics.append(("P/B", f'{raw["pb"]}x'))
+    if raw.get("graham_product") is not None:
+        metrics.append(("PER × P/B", f'{raw["graham_product"]}x'))
+    if raw.get("earnings_yield_pct") is not None:
+        metrics.append(("Earnings Yield", f'{raw["earnings_yield_pct"]}%'))
+    if raw.get("current_ratio") is not None:
+        metrics.append(("Current Ratio", f'{raw["current_ratio"]}x'))
     if raw.get("de") is not None:
         metrics.append(("Deuda/Equity", f'{raw["de"]}x'))
     if raw.get("interest_coverage") is not None:
@@ -755,41 +1123,326 @@ def render_buffett(bres):
                     unsafe_allow_html=True)
 
 
+def render_montecarlo(ticker, current_price, symbol, rf):
+    section_title("Simulación Montecarlo · Probabilidad de subida")
+    c1, c2, c3, c4 = st.columns(4)
+    horizon_map = {
+        "1 Mes (21d)": 21,
+        "3 Meses (63d)": 63,
+        "6 Meses (126d)": 126,
+        "1 Año (252d)": 252,
+    }
+    with c1:
+        horizon_lbl = st.selectbox(
+            "Horizonte", list(horizon_map.keys()), index=3,
+            key=f"mc_h_{ticker}",
+        )
+    with c2:
+        n_sims = st.selectbox(
+            "Simulaciones", [2000, 5000, 10000], index=1,
+            format_func=lambda x: f"{x:,}".replace(",", "."),
+            key=f"mc_n_{ticker}",
+        )
+    with c3:
+        drift_lbl = st.selectbox(
+            "Deriva (Drift)", ["Histórica (2A)", "Conservadora (RF)"],
+            index=0, key=f"mc_d_{ticker}",
+        )
+    with c4:
+        target_up = st.number_input(
+            "Objetivo subida (%)", min_value=1.0, max_value=300.0,
+            value=15.0, step=5.0, key=f"mc_t_{ticker}",
+        )
+
+    days = horizon_map[horizon_lbl]
+    drift_mode = "historical" if drift_lbl.startswith("Hist") else "conservative"
+
+    with st.spinner("Ejecutando trayectorias estocásticas (GBM)..."):
+        mc = cached_montecarlo(
+            ticker, current_price, days, n_sims, drift_mode, round(rf, 4)
+        )
+
+    if "error" in mc:
+        st.info(mc["error"])
+        return
+
+    prob_up = mc["prob_up"]
+    prob_color = (
+        "#1B7A2C" if prob_up >= 60 else (
+            "#0062CC" if prob_up >= 50 else (
+                "#B25000" if prob_up >= 40 else "#C7211F"
+            )
+        )
+    )
+    med_ret = mc["median_ret_pct"]
+    med_sign = "+" if med_ret >= 0 else ""
+
+    st.markdown(
+        f'<div class="aq-mc-hero">'
+        f'<div style="display:flex;justify-content:space-between;align-items:center;'
+        f'gap:24px;flex-wrap:wrap;">'
+        f'<div style="flex:1;min-width:220px;">'
+        f'<div class="aq-mc-kicker">Probabilidad de subida (&gt; 0%) · {horizon_lbl}</div>'
+        f'<div class="aq-mc-prob" style="color:{prob_color};">{prob_up:.1f}%</div>'
+        f'<div class="aq-mc-sub">'
+        f'En {mc["n_sims"]:,} simulaciones GBM, el activo cierra por encima de '
+        f'<b>{symbol}{mc["s0"]:,.2f}</b> en el <b>{prob_up:.1f}%</b> de los escenarios '
+        f'(caída: {mc["prob_down"]:.1f}%).'
+        f'</div></div>'
+        f'<div class="aq-mc-stats">'
+        f'<div><div class="aq-mc-stat-lbl">Mediana (P50)</div>'
+        f'<div class="aq-mc-stat-val">{symbol}{mc["median_final_price"]:,.2f}</div>'
+        f'<div class="aq-mc-stat-meta">{med_sign}{med_ret:.1f}%</div></div>'
+        f'<div><div class="aq-mc-stat-lbl">Alcista (P90)</div>'
+        f'<div class="aq-mc-stat-val" style="color:#1B7A2C;">'
+        f'{symbol}{mc["p90_price"]:,.2f}</div>'
+        f'<div class="aq-mc-stat-meta">+{mc["p90_ret_pct"]:.1f}%</div></div>'
+        f'<div><div class="aq-mc-stat-lbl">Bajista (P10)</div>'
+        f'<div class="aq-mc-stat-val" style="color:#C7211F;">'
+        f'{symbol}{mc["p10_price"]:,.2f}</div>'
+        f'<div class="aq-mc-stat-meta">{mc["p10_ret_pct"]:.1f}%</div></div>'
+        f'</div></div></div>',
+        unsafe_allow_html=True,
+    )
+
+    final_ret_pct = mc["final_ret_pct"]
+    prob_target = float(np.mean(final_ret_pct >= target_up) * 100.0)
+    target_price = mc["s0"] * (1.0 + target_up / 100.0)
+    t_color = "#1B7A2C" if prob_target >= 45 else ("#0062CC" if prob_target >= 25 else "#B25000")
+    st.markdown(
+        f'<div class="aq-mc-target">'
+        f'<div class="aq-mc-target-row">'
+        f'<span style="font-size:14px;color:#1D1D1F;font-weight:600;">'
+        f'Probabilidad de alcanzar ≥ +{target_up:.1f}% '
+        f'<span style="color:#6E6E73;font-weight:500;">({symbol}{target_price:,.2f})</span>'
+        f'</span>'
+        f'<span style="font-size:20px;font-weight:800;color:{t_color};'
+        f'font-feature-settings:\'tnum\' 1;">{prob_target:.1f}%</span>'
+        f'</div>'
+        f'<div class="aq-subscore-bar" style="margin-top:10px;">'
+        f'<div class="aq-subscore-fill" style="width:{min(prob_target, 100.0):.1f}%;'
+        f'background:{t_color};"></div></div></div>',
+        unsafe_allow_html=True,
+    )
+
+    col_up, col_dn = st.columns(2)
+    with col_up:
+        section_title("Probabilidades de subida (%)")
+        rows_up = []
+        for item in mc["upside_ladder"]:
+            p = item["prob"]
+            rows_up.append(
+                f'<div class="aq-mc-row">'
+                f'<span style="font-size:13px;font-weight:600;color:#1D1D1F;min-width:115px;">'
+                f'≥ +{item["pct"]}% <span style="color:#86868B;font-weight:500;">'
+                f'({symbol}{item["target_price"]:,.2f})</span></span>'
+                f'<div class="aq-mc-bar-bg">'
+                f'<div class="aq-mc-bar-fill" style="width:{min(p, 100):.1f}%;'
+                f'background:#34C759;"></div></div>'
+                f'<span style="font-size:14px;font-weight:700;color:#1B7A2C;'
+                f'min-width:52px;text-align:right;font-feature-settings:\'tnum\' 1;">'
+                f'{p:.1f}%</span></div>'
+            )
+        st.markdown(f'<div class="aq-mc-card">{"".join(rows_up)}</div>',
+                    unsafe_allow_html=True)
+
+    with col_dn:
+        section_title("Probabilidades de caída (%)")
+        rows_dn = [
+            f'<div class="aq-mc-row">'
+            f'<span style="font-size:13px;font-weight:600;color:#1D1D1F;min-width:115px;">'
+            f'&lt; 0% <span style="color:#86868B;font-weight:500;">'
+            f'(&lt; {symbol}{mc["s0"]:,.2f})</span></span>'
+            f'<div class="aq-mc-bar-bg">'
+            f'<div class="aq-mc-bar-fill" style="width:{min(mc["prob_down"], 100):.1f}%;'
+            f'background:#FF9500;"></div></div>'
+            f'<span style="font-size:14px;font-weight:700;color:#B25000;'
+            f'min-width:52px;text-align:right;font-feature-settings:\'tnum\' 1;">'
+            f'{mc["prob_down"]:.1f}%</span></div>'
+        ]
+        for item in mc["downside_ladder"]:
+            p = item["prob"]
+            rows_dn.append(
+                f'<div class="aq-mc-row">'
+                f'<span style="font-size:13px;font-weight:600;color:#1D1D1F;min-width:115px;">'
+                f'≤ {item["pct"]}% <span style="color:#86868B;font-weight:500;">'
+                f'({symbol}{item["target_price"]:,.2f})</span></span>'
+                f'<div class="aq-mc-bar-bg">'
+                f'<div class="aq-mc-bar-fill" style="width:{min(p, 100):.1f}%;'
+                f'background:#FF3B30;"></div></div>'
+                f'<span style="font-size:14px;font-weight:700;color:#C7211F;'
+                f'min-width:52px;text-align:right;font-feature-settings:\'tnum\' 1;">'
+                f'{p:.1f}%</span></div>'
+            )
+        st.markdown(f'<div class="aq-mc-card">{"".join(rows_dn)}</div>',
+                    unsafe_allow_html=True)
+
+    section_title("Cono de trayectorias simuladas")
+    x_days = list(range(mc["days"] + 1))
+    fig_fan = go.Figure()
+    sample_paths = mc["sample_paths"]
+    for idx in range(sample_paths.shape[1]):
+        fig_fan.add_trace(go.Scatter(
+            x=x_days, y=sample_paths[:, idx], mode="lines",
+            line=dict(color="rgba(142,142,147,0.14)", width=1),
+            hoverinfo="skip", showlegend=False,
+        ))
+
+    fig_fan.add_trace(go.Scatter(
+        x=x_days, y=mc["band_p90"], mode="lines",
+        line=dict(color="#34C759", width=1.6, dash="dash"),
+        name="P90 (Alcista)", hovertemplate="Día %{x}<br>P90: " + symbol + "%{y:,.2f}<extra></extra>",
+    ))
+    fig_fan.add_trace(go.Scatter(
+        x=x_days, y=mc["band_p10"], mode="lines",
+        line=dict(color="#FF3B30", width=1.6, dash="dash"),
+        fill="tonexty", fillcolor="rgba(0,122,255,0.06)",
+        name="P10 (Bajista)", hovertemplate="Día %{x}<br>P10: " + symbol + "%{y:,.2f}<extra></extra>",
+    ))
+    fig_fan.add_trace(go.Scatter(
+        x=x_days, y=mc["band_p75"], mode="lines",
+        line=dict(color="rgba(52,199,89,0.0)"),
+        hoverinfo="skip", showlegend=False,
+    ))
+    fig_fan.add_trace(go.Scatter(
+        x=x_days, y=mc["band_p25"], mode="lines",
+        line=dict(color="rgba(52,199,89,0.0)"),
+        fill="tonexty", fillcolor="rgba(52,199,89,0.13)",
+        name="Rango P25–P75", hoverinfo="skip",
+    ))
+    fig_fan.add_trace(go.Scatter(
+        x=x_days, y=mc["band_p50"], mode="lines",
+        line=dict(color="#1D1D1F", width=2.6),
+        name="Mediana (P50)", hovertemplate="Día %{x}<br>P50: " + symbol + "%{y:,.2f}<extra></extra>",
+    ))
+    fig_fan.add_hline(
+        y=mc["s0"], line_dash="dot", line_color="rgba(0,0,0,0.28)", line_width=1.2,
+    )
+    fig_fan.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(family="-apple-system, SF Pro Display, Inter, sans-serif",
+                  color="#86868B", size=11),
+        height=360, margin=dict(l=10, r=10, t=12, b=10),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1,
+                    font=dict(size=11, color="#6E6E73")),
+        hoverlabel=dict(bgcolor="#FFFFFF", bordercolor="rgba(0,0,0,0.08)",
+                        font=dict(color="#1D1D1F", family="Inter", size=12)),
+        xaxis=dict(title="Sesiones de mercado", showgrid=False, zeroline=False,
+                   showticklabels=True, tickfont=dict(color="#86868B", size=11)),
+        yaxis=dict(tickprefix=symbol, showgrid=True, gridcolor="rgba(0,0,0,0.05)",
+                   zeroline=False, showticklabels=True,
+                   tickfont=dict(color="#86868B", size=11)),
+    )
+    st.plotly_chart(fig_fan, use_container_width=True, config={"displayModeBar": False})
+
+    section_title("Distribución de retornos finales (%)")
+    up_rets = final_ret_pct[final_ret_pct >= 0]
+    dn_rets = final_ret_pct[final_ret_pct < 0]
+    fig_hist = go.Figure()
+    if len(dn_rets) > 0:
+        fig_hist.add_trace(go.Histogram(
+            x=dn_rets, nbinsx=28, name="Escenarios < 0%",
+            marker_color="rgba(255,59,48,0.68)",
+            hovertemplate="Retorno %{x:.1f}%<br>Frecuencia: %{y}<extra></extra>",
+        ))
+    if len(up_rets) > 0:
+        fig_hist.add_trace(go.Histogram(
+            x=up_rets, nbinsx=35, name="Escenarios ≥ 0%",
+            marker_color="rgba(52,199,89,0.75)",
+            hovertemplate="Retorno %{x:.1f}%<br>Frecuencia: %{y}<extra></extra>",
+        ))
+    fig_hist.add_vline(x=0, line_dash="dot", line_color="#1D1D1F", line_width=1.4)
+    fig_hist.add_vline(
+        x=mc["median_ret_pct"], line_dash="dash", line_color="#007AFF", line_width=1.6,
+    )
+    fig_hist.update_layout(
+        barmode="overlay",
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(family="-apple-system, SF Pro Display, Inter, sans-serif",
+                  color="#86868B", size=11),
+        height=270, margin=dict(l=10, r=10, t=10, b=10),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1,
+                    font=dict(size=11, color="#6E6E73")),
+        hoverlabel=dict(bgcolor="#FFFFFF", bordercolor="rgba(0,0,0,0.08)",
+                        font=dict(color="#1D1D1F", family="Inter", size=12)),
+        xaxis=dict(title="Retorno al vencimiento (%)", ticksuffix="%",
+                   showgrid=False, zeroline=False, showticklabels=True,
+                   tickfont=dict(color="#86868B", size=11)),
+        yaxis=dict(title="Simulaciones", showgrid=True, gridcolor="rgba(0,0,0,0.05)",
+                   zeroline=False, showticklabels=True,
+                   tickfont=dict(color="#86868B", size=11)),
+    )
+    st.plotly_chart(fig_hist, use_container_width=True, config={"displayModeBar": False})
+
+    section_title("Parámetros del modelo GBM")
+    params_items = [
+        ("Deriva anual (μ)", f'{mc["ann_drift_pct"]:+.1f}%', "#1D1D1F"),
+        ("Volatilidad anual (σ)", f'{mc["ann_vol_pct"]:.1f}%', "#1D1D1F"),
+        ("Retorno medio sim.", f'{mc["mean_ret_pct"]:+.1f}%',
+         "#1B7A2C" if mc["mean_ret_pct"] >= 0 else "#C7211F"),
+        ("Muestra histórica", f'{mc["history_bars"]} días', "#6E6E73"),
+    ]
+    cells = "".join([
+        f'<div class="aq-ta-cell">'
+        f'<div class="aq-ta-label">{lbl}</div>'
+        f'<div class="aq-ta-val" style="color:{col};">{val}</div>'
+        f'</div>'
+        for lbl, val, col in params_items
+    ])
+    st.markdown(f'<div class="aq-ta-grid">{cells}</div>', unsafe_allow_html=True)
+    st.caption(
+        "Movimiento Browniano Geométrico (GBM) calibrado con retornos logarítmicos diarios históricos. "
+        "Asume volatilidad constante y distribución log-normal; no constituye predicción garantizada."
+    )
+
+
 # ---------- TOP BAR ----------
-c1, c2, c3 = st.columns([6, 3, 2], vertical_alignment="center")
+c1, c3 = st.columns([9, 2], vertical_alignment="center")
 with c1:
     st.markdown(
         '<div class="aq-logo">'
         '<div class="aq-logo-mark">'
-        '<svg viewBox="0 0 42 42" xmlns="http://www.w3.org/2000/svg">'
+        '<svg viewBox="0 0 44 44" xmlns="http://www.w3.org/2000/svg">'
         '<defs>'
-        '<linearGradient id="aqBg" x1="0" y1="0" x2="1" y2="1">'
-        '<stop offset="0%" stop-color="#2C2C2E"/>'
-        '<stop offset="100%" stop-color="#000000"/>'
+        '<linearGradient id="aqObsidian" x1="0" y1="0" x2="1" y2="1">'
+        '<stop offset="0%" stop-color="#252529"/>'
+        '<stop offset="55%" stop-color="#121215"/>'
+        '<stop offset="100%" stop-color="#050507"/>'
         '</linearGradient>'
-        '<linearGradient id="aqAccent" x1="0" y1="1" x2="1" y2="0">'
-        '<stop offset="0%" stop-color="#34C759"/>'
-        '<stop offset="100%" stop-color="#30D158"/>'
+        '<linearGradient id="aqBorder" x1="0" y1="0" x2="1" y2="1">'
+        '<stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>'
+        '<stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04"/>'
         '</linearGradient>'
+        '<linearGradient id="aqSheen" x1="0" y1="0" x2="0" y2="1">'
+        '<stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.08"/>'
+        '<stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>'
+        '</linearGradient>'
+        '<linearGradient id="aqPlatinum" x1="0" y1="0" x2="0" y2="1">'
+        '<stop offset="0%" stop-color="#FFFFFF"/>'
+        '<stop offset="100%" stop-color="#D1D1D6"/>'
+        '</linearGradient>'
+        '<linearGradient id="aqEmerald" x1="0" y1="1" x2="1" y2="0">'
+        '<stop offset="0%" stop-color="#10B981"/>'
+        '<stop offset="100%" stop-color="#34C759"/>'
+        '</linearGradient>'
+        '<radialGradient id="aqGlow" cx="50%" cy="50%" r="50%">'
+        '<stop offset="0%" stop-color="#34C759" stop-opacity="0.55"/>'
+        '<stop offset="100%" stop-color="#34C759" stop-opacity="0"/>'
+        '</radialGradient>'
         '</defs>'
-        '<rect width="42" height="42" rx="11" fill="url(#aqBg)"/>'
-        '<text x="21" y="29" text-anchor="middle" '
-        'font-family="-apple-system, SF Pro Display, Inter, sans-serif" '
-        'font-size="24" font-weight="700" fill="#FFFFFF" letter-spacing="-0.5">∞</text>'
-        '<circle cx="34" cy="10" r="2.5" fill="url(#aqAccent)"/>'
+        '<rect x="0.5" y="0.5" width="43" height="43" rx="12" fill="url(#aqObsidian)" stroke="url(#aqBorder)" stroke-width="1"/>'
+        '<path d="M 12 1 L 32 1 C 38 1 43 6 43 12 L 43 16 C 32 19 12 19 1 16 L 1 12 C 1 6 6 1 12 1 Z" fill="url(#aqSheen)"/>'
+        '<circle cx="22" cy="22" r="13.5" fill="none" stroke="rgba(255,255,255,0.14)" stroke-width="1.2" stroke-dasharray="66 20" stroke-dashoffset="-7" stroke-linecap="round"/>'
+        '<path d="M 13.5 31.5 L 21.5 12 L 29.5 31.5" fill="none" stroke="url(#aqPlatinum)" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>'
+        '<path d="M 11.5 25.5 L 18.5 22 L 23.2 24.4 L 32.5 14" fill="none" stroke="url(#aqEmerald)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>'
+        '<circle cx="32.5" cy="14" r="4.8" fill="url(#aqGlow)"/>'
+        '<circle cx="32.5" cy="14" r="2.1" fill="#34C759" stroke="#09090B" stroke-width="0.9"/>'
         '</svg>'
         '</div>'
         '<div class="aq-logo-text">'
         '<span class="aq-logo-name">Alpha Quant</span>'
         '<span class="aq-logo-tag">AUTONOMOUS SINGULARITY</span>'
         '</div></div>',
-        unsafe_allow_html=True,
-    )
-with c2:
-    st.markdown(
-        f'<div style="text-align:right;">'
-        f'<span class="aq-rf-pill">RF {RF*100:.2f}%</span>'
-        f'</div>',
         unsafe_allow_html=True,
     )
 with c3:
@@ -865,17 +1518,43 @@ def page_individual():
     is_stock = res["Type"] == "STOCK"
     if is_stock:
         tab1, tab2, tab3, tab4 = st.tabs(
-            ["Fundamentales", "🎩 Buffett", "Técnico", "Detalles"]
+            ["Fundamentales", "🎩 Buffett", "Técnico", "Montecarlo"]
         )
     else:
-        tab1, tab2, tab3 = st.tabs(["Fundamentales", "Técnico", "Detalles"])
-        tab4 = None
+        tab1, tab3, tab4 = st.tabs(["Fundamentales", "Técnico", "Montecarlo"])
+        tab2 = None
 
     with tab1:
         section_title("Puntuación QVM por factor")
         render_subscore_breakdown(res)
         section_title("Fundamentales")
         render_widgets(res["Details"])
+        if not is_stock:
+            extras = res.get("FundExtras") or {}
+            sectors = extras.get("sectors") or {}
+            holdings = extras.get("holdings") or []
+            if sectors or holdings:
+                section_title("Composición")
+                ec1, ec2 = st.columns(2)
+                with ec1:
+                    if sectors:
+                        fig = px.pie(values=list(sectors.values()),
+                                     names=list(sectors.keys()),
+                                     color_discrete_sequence=px.colors.sequential.Emrld)
+                        fig.update_traces(textposition="inside", textinfo="percent",
+                                          marker=dict(line=dict(color="#FFFFFF", width=2)))
+                        fig.update_layout(paper_bgcolor="rgba(0,0,0,0)",
+                                          plot_bgcolor="rgba(0,0,0,0)",
+                                          font=dict(family="Inter", color="#6E6E73"),
+                                          height=340,
+                                          margin=dict(l=0, r=0, t=0, b=0),
+                                          legend=dict(font=dict(color="#6E6E73", size=11)))
+                        st.plotly_chart(fig, use_container_width=True,
+                                        config={"displayModeBar": False})
+                with ec2:
+                    if holdings:
+                        st.dataframe(pd.DataFrame(holdings).head(15),
+                                     use_container_width=True, hide_index=True)
         render_conclusion(res)
 
     if is_stock and tab2 is not None:
@@ -885,54 +1564,27 @@ def page_individual():
     with tab3:
         section_title("Técnico")
         render_ta(res.get("TA"))
-        section_title("Evolución de precio")
-        period_map = {"1M": "1mo", "6M": "6mo", "1A": "1y", "5A": "5y"}
+        section_title("Evolución de precio y RSI (14)")
+        period_options = ["1S", "1M", "3M", "6M", "1A", "2A", "5A", "10A"]
         period_lbl = st.radio(
-            "Period", list(period_map.keys()), index=2,
+            "Period", period_options, index=4,
             horizontal=True, label_visibility="collapsed",
             key=f"period_{res['Ticker']}",
         )
-        render_price_chart(res["Ticker"], period_map[period_lbl])
+        render_price_chart(res["Ticker"], period_lbl, res.get("Symbol", "$"))
 
-    with (tab4 if tab4 else tab3):
-        if res["Type"] == "ETF":
-            extras = res.get("FundExtras") or {}
-            sectors = extras.get("sectors") or {}
-            holdings = extras.get("holdings") or []
-            c1, c2 = st.columns(2)
-            with c1:
-                if sectors:
-                    section_title("Sectores")
-                    fig = px.pie(values=list(sectors.values()),
-                                 names=list(sectors.keys()),
-                                 color_discrete_sequence=px.colors.sequential.Emrld)
-                    fig.update_traces(textposition="inside", textinfo="percent",
-                                      marker=dict(line=dict(color="#FFFFFF", width=2)))
-                    fig.update_layout(paper_bgcolor="rgba(0,0,0,0)",
-                                      plot_bgcolor="rgba(0,0,0,0)",
-                                      font=dict(family="Inter", color="#6E6E73"),
-                                      height=340,
-                                      margin=dict(l=0, r=0, t=0, b=0),
-                                      legend=dict(font=dict(color="#6E6E73", size=11)))
-                    st.plotly_chart(fig, use_container_width=True,
-                                    config={"displayModeBar": False})
-            with c2:
-                if holdings:
-                    section_title("Top holdings")
-                    st.dataframe(pd.DataFrame(holdings).head(15),
-                                 use_container_width=True, hide_index=True)
-        else:
-            section_title("Métricas crudas")
-            st.json(res.get("RawInfo", {}))
+    with tab4:
+        render_montecarlo(res["Ticker"], res.get("Price"), res.get("Symbol", "$"), RF)
 
-        if CONFIG.FEATURE_EXPORT:
-            st.download_button(
-                t("btn_export", LANG),
-                data=json.dumps({"qvm": res, "buffett": bres},
-                                indent=2, ensure_ascii=False, default=str),
-                file_name=f"{res['Ticker']}_analysis.json",
-                mime="application/json", key="dl_analysis",
-            )
+    if CONFIG.FEATURE_EXPORT:
+        st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
+        st.download_button(
+            t("btn_export", LANG),
+            data=json.dumps({"qvm": res, "buffett": bres},
+                            indent=2, ensure_ascii=False, default=str),
+            file_name=f"{res['Ticker']}_analysis.json",
+            mime="application/json", key="dl_analysis",
+        )
 
 
 def page_scanner():
@@ -1066,8 +1718,14 @@ def page_etf():
                 section_title("Top holdings")
                 st.dataframe(pd.DataFrame(holdings).head(15),
                              use_container_width=True, hide_index=True)
-    section_title("Evolución de precio")
-    render_price_chart(ticker, "1y")
+    section_title("Evolución de precio y RSI (14)")
+    etf_periods = ["1S", "1M", "3M", "6M", "1A", "2A", "5A", "10A"]
+    etf_period_lbl = st.radio(
+        "Period ETF", etf_periods, index=4,
+        horizontal=True, label_visibility="collapsed",
+        key=f"etf_period_{ticker}",
+    )
+    render_price_chart(ticker, etf_period_lbl, res.get("Symbol", "$"))
     render_conclusion(res)
 
 

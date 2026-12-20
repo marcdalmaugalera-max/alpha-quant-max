@@ -1,3 +1,4 @@
+import zlib
 import numpy as np
 import pandas as pd
 from data_layer import (
@@ -360,3 +361,111 @@ def analyze_asset(ticker, rf):
     if qt in ("ETF", "MUTUALFUND", "MUTUAL FUND"):
         return analyze_etf(ticker, info, rf)
     return analyze_stock(ticker, info, rf)
+
+
+def monte_carlo_simulation(
+    ticker,
+    current_price=None,
+    days=252,
+    n_sims=5000,
+    drift_mode="historical",
+    rf=0.042,
+):
+    """Run a Geometric Brownian Motion (GBM) Monte Carlo price simulation."""
+    hist = fetch_history_raw(ticker, "2y")
+    if hist.empty or len(hist) < 40:
+        hist = fetch_history_raw(ticker, "1y")
+    if hist.empty or len(hist) < 30:
+        return {"error": "Histórico insuficiente para ejecutar la simulación Montecarlo."}
+
+    close = hist["Close"].dropna()
+    if len(close) < 30:
+        return {"error": "Histórico insuficiente para ejecutar la simulación Montecarlo."}
+
+    s0 = safe_float(current_price)
+    if s0 <= 0:
+        s0 = safe_float(close.iloc[-1])
+    if s0 <= 0:
+        return {"error": f"Precio inicial no válido para {ticker}."}
+
+    log_ret = np.log(close / close.shift(1)).dropna()
+    if len(log_ret) < 25:
+        return {"error": "Retornos históricos insuficientes para calibrar volatilidad."}
+
+    vol_d = float(log_ret.std(ddof=1))
+    if np.isnan(vol_d) or vol_d <= 0:
+        return {"error": "Volatilidad histórica nula o no válida."}
+
+    drift_hist_d = float(log_ret.mean())
+    if drift_mode == "conservative":
+        drift_d = (rf / 252.0) - 0.5 * (vol_d ** 2)
+    else:
+        drift_d = drift_hist_d
+
+    seed = zlib.crc32(f"{ticker}:{int(days)}:{int(n_sims)}:{drift_mode}".encode("utf-8"))
+    rng = np.random.default_rng(seed)
+
+    z = rng.standard_normal((int(days), int(n_sims)))
+    step_log = drift_d + vol_d * z
+    cum_log = np.vstack([np.zeros((1, int(n_sims))), np.cumsum(step_log, axis=0)])
+    paths = s0 * np.exp(cum_log)
+
+    final_prices = paths[-1]
+    final_ret_pct = (final_prices / s0 - 1.0) * 100.0
+
+    prob_up = float(np.mean(final_ret_pct > 0.0) * 100.0)
+    prob_down = 100.0 - prob_up
+
+    upside_thresholds = [5, 10, 20, 30, 50]
+    upside_ladder = [
+        {
+            "pct": thr,
+            "prob": float(np.mean(final_ret_pct >= thr) * 100.0),
+            "target_price": float(s0 * (1.0 + thr / 100.0)),
+        }
+        for thr in upside_thresholds
+    ]
+
+    downside_thresholds = [-10, -20, -30]
+    downside_ladder = [
+        {
+            "pct": thr,
+            "prob": float(np.mean(final_ret_pct <= thr) * 100.0),
+            "target_price": float(s0 * (1.0 + thr / 100.0)),
+        }
+        for thr in downside_thresholds
+    ]
+
+    sample_count = min(50, int(n_sims))
+    return {
+        "ticker": ticker,
+        "s0": float(s0),
+        "days": int(days),
+        "n_sims": int(n_sims),
+        "drift_mode": drift_mode,
+        "history_bars": int(len(close)),
+        "ann_drift_pct": float((np.exp((drift_d + 0.5 * vol_d ** 2) * 252) - 1.0) * 100.0),
+        "ann_cagr_pct": float((np.exp(drift_d * 252) - 1.0) * 100.0),
+        "ann_vol_pct": float(vol_d * np.sqrt(252) * 100.0),
+        "prob_up": prob_up,
+        "prob_down": prob_down,
+        "upside_ladder": upside_ladder,
+        "downside_ladder": downside_ladder,
+        "mean_final_price": float(np.mean(final_prices)),
+        "median_final_price": float(np.percentile(final_prices, 50)),
+        "p10_price": float(np.percentile(final_prices, 10)),
+        "p25_price": float(np.percentile(final_prices, 25)),
+        "p75_price": float(np.percentile(final_prices, 75)),
+        "p90_price": float(np.percentile(final_prices, 90)),
+        "mean_ret_pct": float(np.mean(final_ret_pct)),
+        "median_ret_pct": float(np.percentile(final_ret_pct, 50)),
+        "p10_ret_pct": float(np.percentile(final_ret_pct, 10)),
+        "p90_ret_pct": float(np.percentile(final_ret_pct, 90)),
+        "band_p10": np.percentile(paths, 10, axis=1),
+        "band_p25": np.percentile(paths, 25, axis=1),
+        "band_p50": np.percentile(paths, 50, axis=1),
+        "band_p75": np.percentile(paths, 75, axis=1),
+        "band_p90": np.percentile(paths, 90, axis=1),
+        "sample_paths": paths[:, :sample_count],
+        "final_ret_pct": final_ret_pct,
+    }

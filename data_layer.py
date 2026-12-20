@@ -77,9 +77,11 @@ def fetch_info_raw(ticker):
         return {}
 
 
-def fetch_history_raw(ticker, period="1y"):
+def fetch_history_raw(ticker, period="1y", interval="1d"):
     try:
-        h = _with_retry(lambda: yf.Ticker(ticker).history(period=period))
+        h = _with_retry(
+            lambda: yf.Ticker(ticker).history(period=period, interval=interval)
+        )
         return h if isinstance(h, pd.DataFrame) and not h.empty else pd.DataFrame()
     except Exception:
         return pd.DataFrame()
