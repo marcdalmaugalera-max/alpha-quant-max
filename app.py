@@ -12,10 +12,15 @@ from config import CONFIG
 from i18n import t
 from data_layer import (
     fetch_risk_free_rate, fetch_history_raw, fetch_info_raw,
-    data_freshness, safe_float,
+    data_freshness, safe_float, fetch_quote_snapshot,
 )
-from analytics import analyze_asset, technical_momentum, monte_carlo_simulation
+from analytics import (
+    analyze_asset, technical_momentum, monte_carlo_simulation, analyze_cashflow,
+)
 from buffett_engine import buffett_analyze
+from regime_ml_engine import (
+    run_regime_ml_analysis, compute_confluence, get_backend_capabilities, REGIME_COLORS,
+)
 import persistence as store
 
 
@@ -408,6 +413,35 @@ def cached_montecarlo(ticker, current_price, days, n_sims, drift_mode, rf_rounde
         n_sims=n_sims,
         drift_mode=drift_mode,
         rf=rf_rounded,
+    )
+
+
+@st.cache_data(ttl=CONFIG.CACHE_ANALYSIS_TTL, show_spinner=False)
+def cached_cashflow(ticker):
+    return analyze_cashflow(ticker)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def cached_quote_snapshot(ticker):
+    return fetch_quote_snapshot(ticker)
+
+
+@st.cache_data(ttl=CONFIG.CACHE_ANALYSIS_TTL, show_spinner=False)
+def cached_regime_ml(
+    ticker, benchmark, window, n_states, model_choice,
+    task_type, horizon, cost_bps, last_bar_date, rf_rounded, _progress_cb=None,
+):
+    return run_regime_ml_analysis(
+        ticker=ticker,
+        benchmark=benchmark,
+        window=window,
+        n_states=n_states,
+        model_choice=model_choice,
+        task_type=task_type,
+        horizon=horizon,
+        cost_bps=cost_bps,
+        rf=rf_rounded,
+        progress_cb=_progress_cb,
     )
 
 
@@ -1396,6 +1430,544 @@ def render_montecarlo(ticker, current_price, symbol, rf):
     )
 
 
+def _fmt_cf_compact(val, symbol="$"):
+    if val is None or pd.isna(val):
+        return "N/D"
+    v = float(val)
+    sign = "-" if v < 0 else ""
+    av = abs(v)
+    if av >= 1e9:
+        return f"{sign}{symbol}{av / 1e9:,.2f}B"
+    if av >= 1e6:
+        return f"{sign}{symbol}{av / 1e6:,.2f}M"
+    if av >= 1e3:
+        return f"{sign}{symbol}{av / 1e3:,.1f}K"
+    return f"{sign}{symbol}{av:,.0f}"
+
+
+def _fmt_pct_cell(val, signed=True):
+    if val is None or pd.isna(val):
+        return "N/D"
+    return f"{float(val):+.1f}%" if signed else f"{float(val):.1f}%"
+
+
+def _style_pct_dataframe(df_num, signed=True):
+    fmt_df = df_num.copy().astype(object)
+    for r in df_num.index:
+        for c in df_num.columns:
+            fmt_df.loc[r, c] = _fmt_pct_cell(df_num.loc[r, c], signed=signed)
+
+    def _cell_style(col):
+        styles = []
+        for idx in col.index:
+            raw = df_num.loc[idx, col.name]
+            if pd.isna(raw):
+                styles.append("color: #86868B;")
+            elif raw > 0:
+                styles.append("background-color: rgba(52,199,89,0.10); color: #1B7A2C; font-weight: 600;")
+            elif raw < 0:
+                styles.append("background-color: rgba(255,59,48,0.09); color: #C7211F; font-weight: 600;")
+            else:
+                styles.append("color: #1D1D1F;")
+        return styles
+
+    return fmt_df.style.apply(_cell_style, axis=0)
+
+
+def render_cashflow(res):
+    section_title(t("cf_title", LANG))
+    cf_res = cached_cashflow(res["Ticker"])
+    if not cf_res or not cf_res.get("available"):
+        if cf_res and cf_res.get("reason") == "etf_or_fund":
+            st.info(t("cf_etf_notice", LANG))
+        else:
+            st.info(t("cf_empty_notice", LANG))
+        return
+
+    symbol = cf_res.get("symbol", "$")
+    currency = cf_res.get("currency", "USD")
+
+    c1, c2, c3 = st.columns([1.3, 1.4, 1.1])
+    with c1:
+        gran_lbl = st.radio(
+            t("cf_granularity", LANG),
+            [t("cf_annual", LANG), t("cf_quarterly", LANG)],
+            horizontal=True,
+            key=f"cf_gran_{res['Ticker']}",
+        )
+    with c2:
+        mode_lbl = st.radio(
+            t("cf_view_mode", LANG),
+            [t("cf_abs", LANG), t("cf_pct", LANG)],
+            horizontal=True,
+            key=f"cf_mode_{res['Ticker']}",
+        )
+    is_quarterly = gran_lbl == t("cf_quarterly", LANG)
+    is_pct_mode = mode_lbl == t("cf_pct", LANG)
+
+    pct_type = "YoY"
+    with c3:
+        if is_quarterly and is_pct_mode:
+            pct_type = st.radio(
+                "Tipo variación", ["YoY (%)", "QoQ (%)"],
+                horizontal=True, key=f"cf_pct_type_{res['Ticker']}",
+            )
+
+    block = cf_res.get("quarterly") if is_quarterly else cf_res.get("annual")
+    if block is None or block["values_df"].empty:
+        st.info(f"Sin datos {'trimestrales' if is_quarterly else 'anuales'} de Cash Flow disponibles.")
+        return
+
+    val_df = block["values_df"]
+    ttm_fcf = val_df.loc["Free Cash Flow (FCF)", "TTM"] if block["has_ttm"] else np.nan
+    cagr_val = block.get("fcf_cagr_pct")
+    kpi_items = [
+        ("Último FCF", _fmt_cf_compact(block.get("latest_fcf"), symbol),
+         "#1B7A2C" if (block.get("latest_fcf") or 0) > 0 else "#C7211F"),
+        ("Margen FCF", _fmt_pct_cell(block.get("latest_fcf_margin_pct"), signed=False), "#1D1D1F"),
+        ("CAGR FCF", f"{cagr_val:+.1f}%" if cagr_val is not None else "N/D",
+         "#1B7A2C" if (cagr_val or 0) > 0 else ("#C7211F" if cagr_val is not None else "#86868B")),
+        ("FCF TTM" if is_quarterly else "Divisa",
+         _fmt_cf_compact(ttm_fcf, symbol) if is_quarterly else currency,
+         "#1D1D1F"),
+    ]
+    cells = "".join([
+        f'<div class="aq-ta-cell">'
+        f'<div class="aq-ta-label">{lbl}</div>'
+        f'<div class="aq-ta-val" style="color:{col};">{val}</div>'
+        f'</div>'
+        for lbl, val, col in kpi_items
+    ])
+    st.markdown(f'<div class="aq-ta-grid">{cells}</div>', unsafe_allow_html=True)
+
+    # Table display
+    if not is_pct_mode:
+        disp_df = val_df.copy().astype(object)
+        for r in val_df.index:
+            for c in val_df.columns:
+                if r == "Margen FCF (%)":
+                    disp_df.loc[r, c] = _fmt_pct_cell(val_df.loc[r, c], signed=False)
+                else:
+                    disp_df.loc[r, c] = _fmt_cf_compact(val_df.loc[r, c], symbol)
+        st.dataframe(disp_df, use_container_width=True)
+        csv_source = val_df
+    else:
+        pct_df = block["qoq_df"] if (is_quarterly and "QoQ" in pct_type) else block["yoy_df"]
+        if pct_df is None or pct_df.empty:
+            st.info("No hay suficientes periodos consecutivos para calcular variaciones porcentuales.")
+            csv_source = val_df
+        else:
+            st.dataframe(_style_pct_dataframe(pct_df, signed=True), use_container_width=True)
+            csv_source = pct_df
+
+    st.download_button(
+        t("cf_download_csv", LANG),
+        data=csv_source.to_csv(index=True).encode("utf-8"),
+        file_name=f"{res['Ticker']}_cashflow_{'quarterly' if is_quarterly else 'annual'}.csv",
+        mime="text/csv",
+        key=f"dl_cf_csv_{res['Ticker']}_{gran_lbl}_{mode_lbl}",
+    )
+
+    # Complementary Plotly chart (exclude TTM from time-series bar plot)
+    plot_cols = [c for c in val_df.columns if c != "TTM"]
+    if plot_cols:
+        section_title("CFO · CapEx · Free Cash Flow y Margen FCF (%)")
+        cfo_vals = val_df.loc["CFO (Flujo Operativo)", plot_cols] / 1e6
+        capex_vals = val_df.loc["CapEx", plot_cols] / 1e6
+        fcf_vals = val_df.loc["Free Cash Flow (FCF)", plot_cols] / 1e6
+        margin_vals = val_df.loc["Margen FCF (%)", plot_cols]
+        has_margin = margin_vals.notna().any()
+
+        fig_cf = make_subplots(specs=[[{"secondary_y": True}]])
+        fig_cf.add_trace(
+            go.Bar(
+                x=plot_cols, y=cfo_vals, name="CFO",
+                marker_color="#007AFF",
+                hovertemplate="%{x}<br>CFO: " + symbol + "%{y:,.1f}M<extra></extra>",
+            ),
+            secondary_y=False,
+        )
+        fig_cf.add_trace(
+            go.Bar(
+                x=plot_cols, y=capex_vals, name="CapEx (salida)",
+                marker_color="#FF9500",
+                hovertemplate="%{x}<br>CapEx: " + symbol + "%{y:,.1f}M<extra></extra>",
+            ),
+            secondary_y=False,
+        )
+        fig_cf.add_trace(
+            go.Bar(
+                x=plot_cols, y=fcf_vals, name="FCF",
+                marker_color="#34C759",
+                hovertemplate="%{x}<br>FCF: " + symbol + "%{y:,.1f}M<extra></extra>",
+            ),
+            secondary_y=False,
+        )
+        if has_margin:
+            fig_cf.add_trace(
+                go.Scatter(
+                    x=plot_cols, y=margin_vals, name="Margen FCF (%)",
+                    mode="lines+markers",
+                    line=dict(color="#1D1D1F", width=2.2),
+                    marker=dict(size=6, color="#1D1D1F"),
+                    hovertemplate="%{x}<br>Margen FCF: %{y:.1f}%<extra></extra>",
+                ),
+                secondary_y=True,
+            )
+
+        fig_cf.update_layout(
+            barmode="group",
+            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+            font=dict(family="-apple-system, SF Pro Display, Inter, sans-serif",
+                      color="#86868B", size=11),
+            height=370, margin=dict(l=8, r=8, t=12, b=8),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1,
+                        font=dict(size=11, color="#6E6E73")),
+            hoverlabel=dict(bgcolor="#FFFFFF", bordercolor="rgba(0,0,0,0.08)",
+                            font=dict(color="#1D1D1F", family="Inter", size=12)),
+        )
+        fig_cf.update_xaxes(showgrid=False, tickfont=dict(color="#86868B", size=11))
+        fig_cf.update_yaxes(
+            title_text=f"Millones ({currency})",
+            tickprefix=symbol, showgrid=True, gridcolor="rgba(0,0,0,0.05)",
+            zeroline=True, zerolinecolor="rgba(0,0,0,0.15)",
+            tickfont=dict(color="#86868B", size=11), secondary_y=False,
+        )
+        if has_margin:
+            fig_cf.update_yaxes(
+                title_text="Margen FCF (%)", ticksuffix="%",
+                showgrid=False, zeroline=False,
+                tickfont=dict(color="#1D1D1F", size=11), secondary_y=True,
+            )
+        st.plotly_chart(fig_cf, use_container_width=True, config={"displayModeBar": False})
+
+    st.caption(
+        f"Convención de signos ({currency}): CapEx, Dividendos Pagados y Recompra de Acciones "
+        "se muestran como magnitudes positivas de salida de caja (FCF = CFO − CapEx). "
+        "Los datos ausentes del proveedor figuran como N/D."
+    )
+
+
+def render_regime_ml(res):
+    section_title("Régimen de Mercado (HMM) · ML Fuera de Muestra · Confluencia")
+    st.warning(f"⚠ {t('rml_disclaimer', LANG)}")
+
+    caps = get_backend_capabilities()
+    if not caps["lightgbm"] or not caps["xgboost"]:
+        st.info(
+            "ℹ `LightGBM` / `XGBoost` nativos no pudieron cargarse en este Mac "
+            "(`libomp.dylib` no disponible). Se activa automáticamente el fallback equivalente "
+            "`HistGradientBoosting` de `scikit-learn`. " + caps["recommended_python_note"]
+        )
+
+    ticker = res["Ticker"]
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        benchmark = st.selectbox(
+            "Benchmark", ["SPY", "^GSPC", "QQQ", "^IBEX", "EFA"],
+            index=0, key=f"rml_bm_{ticker}",
+        )
+    with c2:
+        window = st.selectbox(
+            "Ventana histórica", ["3y", "5y", "10y", "max"],
+            index=1, key=f"rml_win_{ticker}",
+        )
+    with c3:
+        n_states = st.selectbox(
+            "Estados HMM", [2, 3, 4], index=1, key=f"rml_st_{ticker}",
+        )
+    with c4:
+        horizon = st.selectbox(
+            "Horizonte H (sesiones)", [5, 20, 60], index=1, key=f"rml_h_{ticker}",
+        )
+
+    c5, c6, c7 = st.columns(3)
+    with c5:
+        model_choice = st.selectbox(
+            "Modelo ML",
+            ["Comparativa", "LightGBM", "XGBoost", "HistGradientBoosting (sklearn)"],
+            index=0, key=f"rml_mod_{ticker}",
+        )
+    with c6:
+        task_lbl = st.selectbox(
+            "Objetivo predictivo",
+            ["Dirección (> 0%)", "Exceso vs Benchmark", "Retorno esperado (Regresión)"],
+            index=0, key=f"rml_task_{ticker}",
+        )
+    with c7:
+        cost_bps = st.number_input(
+            "Costes / Slippage (bps)", min_value=0.0, max_value=100.0,
+            value=10.0, step=2.5, key=f"rml_cost_{ticker}",
+        )
+
+    task_map = {
+        "Dirección (> 0%)": "direction",
+        "Exceso vs Benchmark": "excess_benchmark",
+        "Retorno esperado (Regresión)": "regression",
+    }
+    task_type = task_map[task_lbl]
+
+    with st.expander("Pesos de Confluencia (ajustables en tiempo real)", expanded=False):
+        wc1, wc2, wc3, wc4 = st.columns(4)
+        w_hmm = wc1.slider("Régimen HMM", 0.0, 1.0, 0.25, 0.05, key=f"rml_wh_{ticker}")
+        w_ml = wc2.slider("Predicción ML OOS", 0.0, 1.0, 0.30, 0.05, key=f"rml_wm_{ticker}")
+        w_fund = wc3.slider("Fundamentales", 0.0, 1.0, 0.25, 0.05, key=f"rml_wf_{ticker}")
+        w_cf = wc4.slider("Cash Flow / FCF", 0.0, 1.0, 0.20, 0.05, key=f"rml_wc_{ticker}")
+    weights = {"hmm": w_hmm, "ml": w_ml, "fundamental": w_fund, "cashflow": w_cf}
+
+    state_key = f"rml_output_{ticker}"
+    run_btn = st.button(
+        t("rml_run_btn", LANG), type="primary", key=f"btn_rml_{ticker}",
+    )
+
+    if run_btn:
+        hist_5d = cached_history(ticker, "5d")
+        fresh = data_freshness(hist_5d)
+        last_bar_date = (fresh.get("last_bar") or "")[:10]
+        pbar = st.progress(0.0, text="Inicializando pipeline HMM + ML...")
+        status_txt = st.empty()
+
+        def _on_prog(pct, msg):
+            pbar.progress(min(max(float(pct), 0.0), 1.0), text=msg)
+            status_txt.caption(msg)
+
+        out = cached_regime_ml(
+            ticker=ticker,
+            benchmark=benchmark,
+            window=window,
+            n_states=int(n_states),
+            model_choice=model_choice,
+            task_type=task_type,
+            horizon=int(horizon),
+            cost_bps=float(cost_bps),
+            last_bar_date=last_bar_date,
+            rf_rounded=round(RF, 4),
+            _progress_cb=_on_prog,
+        )
+        pbar.empty()
+        status_txt.empty()
+        st.session_state[state_key] = out
+
+    out = st.session_state.get(state_key)
+    if out is None:
+        empty_state(
+            "🧠",
+            "Análisis HMM + ML bajo demanda",
+            "Configura los parámetros y pulsa «Ejecutar / Reentrenar análisis HMM + ML» "
+            "para detectar regímenes sin sesgo futuro y validar modelos fuera de muestra.",
+        )
+        return
+
+    if "error" in out:
+        st.warning(f"⚠ {out['error']}")
+        return
+
+    hmm_res = out["hmm"]
+    ml_res = out["ml"]
+    # Live re-evaluation of Confluence when user moves weight sliders
+    conf = compute_confluence(
+        ticker=out["ticker"],
+        is_etf_or_fund=out["is_etf_or_fund"],
+        hmm_res=hmm_res,
+        ml_res=ml_res,
+        bench_hmm_res=out.get("bench_hmm"),
+        rf=RF,
+        weights=weights,
+    )
+
+    # 1. Confluence Hero & Audit Matrix
+    section_title("Matriz de Confluencia Multi-Pilar")
+    c_color = STATUS_COLORS.get(conf["status"], "#1D1D1F")
+    st.markdown(
+        f'<div class="aq-mc-hero">'
+        f'<div style="display:flex;justify-content:space-between;align-items:center;gap:20px;flex-wrap:wrap;">'
+        f'<div>'
+        f'<div class="aq-mc-kicker">Confluencia Estadística + Fundamental</div>'
+        f'<div class="aq-mc-prob" style="color:{c_color};font-size:34px;">{conf["classification"]}</div>'
+        f'<div class="aq-mc-sub">Score compuesto ponderado: <b>{conf["composite_score"]:.1f} / 100</b> · '
+        f'Última barra: {out["last_date"]} · Benchmark: {out["benchmark"]}</div>'
+        f'</div>'
+        f'<div style="font-size:38px;font-weight:800;color:{c_color};font-feature-settings:\'tnum\' 1;">'
+        f'{conf["composite_score"]:.0f}<span style="font-size:16px;color:#86868B;">/100</span></div>'
+        f'</div></div>',
+        unsafe_allow_html=True,
+    )
+    st.dataframe(conf["matrix_df"], use_container_width=True, hide_index=True)
+
+    # 2. HMM Block
+    section_title("Bloque HMM · Régimen de Mercado")
+    hmm_mode = st.radio(
+        "Modo de decodificación HMM",
+        ["Causal filtrado (sin look-ahead)", "Suavizado histórico completo (solo descriptivo)"],
+        horizontal=True,
+        key=f"hmm_view_mode_{ticker}",
+    )
+    use_smoothed = "Suavizado" in hmm_mode
+    states_s = hmm_res["smoothed_states"] if use_smoothed else hmm_res["causal_states"]
+    probs_df = hmm_res["smoothed_probs"] if use_smoothed else hmm_res["causal_probs"]
+
+    prob_pills = " · ".join([f"{k}: {v:.1f}%" for k, v in hmm_res["current_probs"].items()])
+    curr_reg_color = REGIME_COLORS.get(hmm_res["current_label"], "#1D1D1F")
+    st.markdown(
+        f'<div style="background:#FBFBFD;border:1px solid rgba(0,0,0,0.06);'
+        f'border-left:3px solid {curr_reg_color};border-radius:14px;padding:14px 18px;margin-bottom:12px;">'
+        f'<div style="font-size:13px;font-weight:700;color:{curr_reg_color};">'
+        f'Régimen causal actual: {hmm_res["current_label"]} ({hmm_res["confidence_pct"]:.1f}% confianza)</div>'
+        f'<div style="font-size:12px;color:#6E6E73;margin-top:4px;">{prob_pills}</div>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+    # Price colored by regime (contiguous background segments)
+    fig_reg = go.Figure()
+    close_s = hmm_res["close"]
+    valid_st = states_s[states_s >= 0]
+    if not valid_st.empty:
+        # Group contiguous regime intervals to keep vrects fast and clean
+        vals = valid_st.values
+        dates = valid_st.index
+        seg_start = 0
+        for i in range(1, len(vals) + 1):
+            if i == len(vals) or vals[i] != vals[seg_start]:
+                st_id = int(vals[seg_start])
+                lbl = hmm_res["labels"][st_id]
+                col = REGIME_COLORS.get(lbl, "#86868B")
+                x0 = dates[seg_start]
+                x1 = dates[min(i, len(vals) - 1)]
+                fig_reg.add_vrect(
+                    x0=x0, x1=x1, fillcolor=col, opacity=0.14, line_width=0,
+                )
+                seg_start = i
+
+    fig_reg.add_trace(go.Scatter(
+        x=close_s.index, y=close_s.values, mode="lines",
+        line=dict(color="#1D1D1F", width=1.8), name=ticker,
+        hovertemplate="<b>%{x|%d %b %Y}</b><br>Precio: %{y:,.2f}<extra></extra>",
+    ))
+    fig_reg.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(family="-apple-system, SF Pro Display, Inter, sans-serif", color="#86868B", size=11),
+        height=320, margin=dict(l=8, r=8, t=10, b=8), showlegend=False,
+        xaxis=dict(showgrid=False, tickfont=dict(color="#86868B", size=11)),
+        yaxis=dict(showgrid=True, gridcolor="rgba(0,0,0,0.05)",
+                   tickfont=dict(color="#86868B", size=11)),
+    )
+    st.plotly_chart(fig_reg, use_container_width=True, config={"displayModeBar": False})
+
+    # State probabilities evolution
+    fig_prob = go.Figure()
+    for lbl in probs_df.columns:
+        s_p = probs_df[lbl].dropna() * 100.0
+        fig_prob.add_trace(go.Scatter(
+            x=s_p.index, y=s_p.values, mode="lines", name=lbl,
+            stackgroup="one",
+            line=dict(width=0.8, color=REGIME_COLORS.get(lbl, "#86868B")),
+            hovertemplate=f"{lbl}: %{{y:.1f}}%<extra></extra>",
+        ))
+    fig_prob.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(family="-apple-system, SF Pro Display, Inter, sans-serif", color="#86868B", size=11),
+        height=230, margin=dict(l=8, r=8, t=10, b=8),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1,
+                    font=dict(size=10, color="#6E6E73")),
+        xaxis=dict(showgrid=False, tickfont=dict(color="#86868B", size=11)),
+        yaxis=dict(range=[0, 100], ticksuffix="%", showgrid=True,
+                   gridcolor="rgba(0,0,0,0.05)", tickfont=dict(color="#86868B", size=11)),
+    )
+    st.plotly_chart(fig_prob, use_container_width=True, config={"displayModeBar": False})
+
+    hc1, hc2 = st.columns([1.3, 1.0])
+    with hc1:
+        st.caption("Estadísticas por régimen (estados causales)")
+        st.dataframe(hmm_res["regime_stats"], use_container_width=True, hide_index=True)
+    with hc2:
+        st.caption("Matriz de transición causal")
+        st.dataframe(hmm_res["transition_matrix"].round(3), use_container_width=True)
+
+    # 3. ML Block
+    section_title("Bloque Predictivo · Validación Walk-Forward con Purging & Embargo")
+    live_txt = (
+        f"Probabilidad positiva (H={ml_res['horizon']}d): <b>{ml_res['live_prob_up']:.1f}%</b>"
+        if ml_res.get("live_prob_up") is not None
+        else f"Retorno esperado (H={ml_res['horizon']}d): <b>{ml_res['live_expected_ret_pct']:+.2f}%</b>"
+    )
+    st.markdown(
+        f'<div style="background:#FBFBFD;border:1px solid rgba(0,0,0,0.06);'
+        f'border-radius:14px;padding:14px 18px;margin-bottom:12px;">'
+        f'<div style="font-size:14px;color:#1D1D1F;">Modelo principal: <b>{ml_res["model_label"]}</b> · '
+        f'{live_txt}</div>'
+        f'<div style="font-size:12px;color:#6E6E73;margin-top:4px;">'
+        f'Folds temporales: {ml_res["n_splits"]} · Muestras OOS: {ml_res["oos_samples"]} · '
+        f'Aporte variables HMM: <b>{ml_res["hmm_importance_share_pct"]:.1f}%</b></div>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+    m_cells = "".join([
+        f'<div class="aq-ta-cell">'
+        f'<div class="aq-ta-label">{k}</div>'
+        f'<div class="aq-ta-val">{v if v is not None else "N/D"}</div>'
+        f'</div>'
+        for k, v in ml_res["metrics"].items()
+    ])
+    st.markdown(f'<div class="aq-ta-grid">{m_cells}</div>', unsafe_allow_html=True)
+
+    if out.get("comparison_df") is not None and not out["comparison_df"].empty:
+        st.caption("Comparativa de modelos fuera de muestra")
+        st.dataframe(out["comparison_df"], use_container_width=True, hide_index=True)
+
+    mc1, mc2 = st.columns([1.4, 1.0])
+    with mc1:
+        st.caption(
+            f"Backtest orientativo OOS por tramos vs Buy & Hold "
+            f"(Estrategia: {ml_res['oos_total_return_pct']:+.1f}% vs B&H: {ml_res['bh_total_return_pct']:+.1f}%)"
+        )
+        bt_df = ml_res["backtest"]
+        fig_bt = go.Figure()
+        fig_bt.add_trace(go.Scatter(
+            x=bt_df.index, y=bt_df["Estrategia OOS"], mode="lines",
+            name="Estrategia ML OOS", line=dict(color="#34C759", width=2.2),
+        ))
+        fig_bt.add_trace(go.Scatter(
+            x=bt_df.index, y=bt_df["Buy & Hold"], mode="lines",
+            name="Buy & Hold", line=dict(color="#86868B", width=1.6, dash="dash"),
+        ))
+        fig_bt.update_layout(
+            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+            font=dict(family="-apple-system, SF Pro Display, Inter, sans-serif", color="#86868B", size=11),
+            height=290, margin=dict(l=8, r=8, t=10, b=8),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            xaxis=dict(showgrid=False),
+            yaxis=dict(ticksuffix="%", showgrid=True, gridcolor="rgba(0,0,0,0.05)"),
+        )
+        st.plotly_chart(fig_bt, use_container_width=True, config={"displayModeBar": False})
+
+    with mc2:
+        st.caption("Importancia de features (Top 12)")
+        imp_top = ml_res["feature_importance"].head(12).iloc[::-1]
+        bar_cols = ["#5856D6" if g == "HMM Causal" else "#007AFF" for g in imp_top["Grupo"]]
+        fig_imp = go.Figure(go.Bar(
+            x=imp_top["Importancia (%)"], y=imp_top["Feature"], orientation="h",
+            marker_color=bar_cols,
+            hovertemplate="%{y}: %{x:.2f}%<extra></extra>",
+        ))
+        fig_imp.update_layout(
+            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+            font=dict(family="-apple-system, SF Pro Display, Inter, sans-serif", color="#86868B", size=11),
+            height=290, margin=dict(l=8, r=8, t=10, b=8),
+            xaxis=dict(ticksuffix="%", showgrid=True, gridcolor="rgba(0,0,0,0.05)"),
+            yaxis=dict(showgrid=False),
+        )
+        st.plotly_chart(fig_imp, use_container_width=True, config={"displayModeBar": False})
+
+    if ml_res.get("confusion_matrix") is not None:
+        cm = ml_res["confusion_matrix"]
+        st.caption(
+            f"Matriz de confusión OOS — TN: {cm[0, 0]} · FP: {cm[0, 1]} · "
+            f"FN: {cm[1, 0]} · TP: {cm[1, 1]}"
+        )
+
+
 # ---------- TOP BAR ----------
 c1, c3 = st.columns([9, 2], vertical_alignment="center")
 with c1:
@@ -1461,6 +2033,7 @@ NAV_ITEMS = [
     ("etf", "ETFs", "ETFs"),
     ("compare", "Comparar", "Compare"),
     ("portfolio", "Cartera", "Portfolio"),
+    ("favorites", "Favoritos", "Favorites"),
     ("alerts", "Alertas", "Alerts"),
 ]
 nav_labels = [item[1] if LANG == "es" else item[2] for item in NAV_ITEMS]
@@ -1475,8 +2048,19 @@ selected_key = next(
 )
 
 
+def _navigate_to_analysis(tk):
+    st.session_state["main_nav"] = "Análisis" if st.session_state.get("lang", "es") == "es" else "Analysis"
+    st.session_state["ticker_input"] = tk
+    st.session_state["auto_analyze_ticker"] = tk
+
+
 def page_individual():
     page_title(t("nav_individual", LANG))
+    fav_warn = store.get_favorites_warning()
+    if fav_warn:
+        st.warning(fav_warn)
+        store.clear_favorites_warning()
+
     c1, c2 = st.columns([4, 1], vertical_alignment="bottom")
     with c1:
         ticker = st.text_input(
@@ -1487,6 +2071,11 @@ def page_individual():
     with c2:
         run = st.button("Analizar", type="primary",
                         use_container_width=True, key="btn_analizar")
+
+    auto_tk = st.session_state.pop("auto_analyze_ticker", None)
+    if auto_tk:
+        ticker = auto_tk
+        run = True
 
     if not run and "last_result" not in st.session_state:
         empty_state("🔍", "Empieza tu análisis",
@@ -1512,16 +2101,48 @@ def page_individual():
         st.info("Verifica el ticker. Ejemplos: `AAPL`, `SAN.MC`, `SPY`, `VWCE.DE`.")
         return
 
-    show_freshness(res["Ticker"])
+    cf_top1, cf_top2 = st.columns([4, 1.5], vertical_alignment="center")
+    with cf_top1:
+        show_freshness(res["Ticker"])
+    with cf_top2:
+        is_fav = store.is_favorite(res["Ticker"])
+        fav_btn_lbl = t("fav_remove", LANG) if is_fav else t("fav_add", LANG)
+        if st.button(fav_btn_lbl, use_container_width=True, key=f"fav_btn_{res['Ticker']}"):
+            if is_fav:
+                store.remove_favorite(res["Ticker"])
+                st.toast(f"{res['Ticker']} eliminado de Favoritos")
+            else:
+                asset_t = "etf" if res["Type"] == "ETF" else "stock"
+                store.add_favorite(
+                    ticker=res["Ticker"],
+                    name=res.get("Name") or res["Ticker"],
+                    asset_type=asset_t,
+                    category="Seguimiento",
+                    reference_price=res.get("Price"),
+                )
+                st.toast(f"★ {res['Ticker']} guardado en Favoritos")
+            st.rerun()
+
     render_hero(res, bres)
 
     is_stock = res["Type"] == "STOCK"
     if is_stock:
-        tab1, tab2, tab3, tab4 = st.tabs(
-            ["Fundamentales", "🎩 Buffett", "Técnico", "Montecarlo"]
-        )
+        tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+            t("tab_fundamentals", LANG),
+            t("tab_buffett", LANG),
+            t("tab_technical", LANG),
+            t("tab_cashflow", LANG),
+            t("tab_montecarlo", LANG),
+            t("tab_regime_ml", LANG),
+        ])
     else:
-        tab1, tab3, tab4 = st.tabs(["Fundamentales", "Técnico", "Montecarlo"])
+        tab1, tab3, tab4, tab5, tab6 = st.tabs([
+            t("tab_fundamentals", LANG),
+            t("tab_technical", LANG),
+            t("tab_cashflow", LANG),
+            t("tab_montecarlo", LANG),
+            t("tab_regime_ml", LANG),
+        ])
         tab2 = None
 
     with tab1:
@@ -1574,7 +2195,13 @@ def page_individual():
         render_price_chart(res["Ticker"], period_lbl, res.get("Symbol", "$"))
 
     with tab4:
+        render_cashflow(res)
+
+    with tab5:
         render_montecarlo(res["Ticker"], res.get("Price"), res.get("Symbol", "$"), RF)
+
+    with tab6:
+        render_regime_ml(res)
 
     if CONFIG.FEATURE_EXPORT:
         st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
@@ -1881,6 +2508,178 @@ def page_portfolio():
     st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
 
 
+def page_favorites():
+    page_title(t("nav_favorites", LANG))
+    fav_warn = store.get_favorites_warning()
+    if fav_warn:
+        st.warning(fav_warn)
+        store.clear_favorites_warning()
+
+    favorites = store.load_favorites()
+
+    with st.form("add_favorite_form", clear_on_submit=True):
+        fc1, fc2, fc3, fc4, fc5 = st.columns([1.4, 1.0, 1.3, 2.2, 1.1], vertical_alignment="bottom")
+        with fc1:
+            new_tk = st.text_input("Ticker", placeholder="AAPL, SPY...", key="fav_add_tk").strip().upper()
+        with fc2:
+            new_type = st.selectbox("Tipo", ["stock", "etf", "fund", "other"], key="fav_add_type")
+        with fc3:
+            new_cat = st.selectbox("Categoría", store.FAVORITE_CATEGORIES, index=4, key="fav_add_cat")
+        with fc4:
+            new_note = st.text_input("Nota (opcional)", placeholder="Tesis, precio objetivo...", key="fav_add_note")
+        with fc5:
+            submitted = st.form_submit_button("Añadir", type="primary", use_container_width=True)
+
+        if submitted and new_tk:
+            if store.is_favorite(new_tk):
+                st.info(f"**{new_tk}** ya está en Favoritos.")
+            else:
+                info = fetch_info_raw(new_tk)
+                qt = str(info.get("quoteType", "")).upper()
+                inferred_type = (
+                    "etf" if qt == "ETF" else ("fund" if qt in ("MUTUALFUND", "MUTUAL FUND") else new_type)
+                )
+                snap = cached_quote_snapshot(new_tk)
+                name = info.get("shortName") or info.get("longName") or new_tk
+                store.add_favorite(
+                    ticker=new_tk,
+                    name=name,
+                    asset_type=inferred_type,
+                    category=new_cat,
+                    note=new_note,
+                    reference_price=snap.get("price"),
+                )
+                st.rerun()
+
+    if not favorites:
+        empty_state("⭐", t("fav_empty_title", LANG), t("fav_empty_desc", LANG))
+    else:
+        sc1, sc2, sc3 = st.columns([2.2, 1.2, 1.2])
+        with sc1:
+            q_search = st.text_input(
+                t("fav_search", LANG), placeholder="NVDA, Apple, SPY...",
+                key="fav_search_input",
+            ).strip().lower()
+        with sc2:
+            f_type = st.selectbox(
+                t("fav_filter_type", LANG), ["Todos", "stock", "etf", "fund", "other"],
+                key="fav_filter_type_sel",
+            )
+        with sc3:
+            cats = sorted({item.get("category", "Seguimiento") for item in favorites})
+            f_cat = st.selectbox(
+                t("fav_filter_cat", LANG), ["Todas"] + cats,
+                key="fav_filter_cat_sel",
+            )
+
+        filtered = [
+            item for item in favorites
+            if (not q_search or q_search in item["ticker"].lower() or q_search in item.get("name", "").lower())
+            and (f_type == "Todos" or item.get("asset_type") == f_type)
+            and (f_cat == "Todas" or item.get("category") == f_cat)
+        ]
+
+        section_title(f"Activos guardados ({len(filtered)} / {len(favorites)})")
+        if not filtered:
+            st.info("Ningún favorito coincide con los filtros actuales.")
+        else:
+            for item in filtered:
+                tk = item["ticker"]
+                snap = cached_quote_snapshot(tk)
+                cur_p = snap.get("price")
+                chg_1d = snap.get("daily_change_pct")
+                ref_p = item.get("reference_price")
+                since_ref = (
+                    ((cur_p / ref_p) - 1.0) * 100.0
+                    if (cur_p is not None and ref_p is not None and ref_p > 0)
+                    else None
+                )
+
+                p_txt = f"${cur_p:,.2f}" if cur_p is not None else "N/D"
+                chg_col = "#1B7A2C" if (chg_1d or 0) >= 0 else "#C7211F"
+                chg_txt = f"{chg_1d:+.2f}% hoy" if chg_1d is not None else "N/D"
+                ref_txt = f" · {since_ref:+.2f}% desde guardado" if since_ref is not None else ""
+                added_txt = str(item.get("added_at", ""))[:10]
+
+                row_c1, row_c2, row_c3, row_c4, row_c5 = st.columns(
+                    [2.2, 1.75, 1.85, 1.35, 0.7], vertical_alignment="center"
+                )
+                with row_c1:
+                    st.markdown(
+                        f'<div style="padding:6px 0;">'
+                        f'<span style="font-size:16px;font-weight:700;color:#1D1D1F;">{tk}</span> '
+                        f'<span style="font-size:11px;color:#6E6E73;background:#F5F5F7;'
+                        f'padding:2px 8px;border-radius:100px;text-transform:uppercase;">'
+                        f'{item.get("asset_type", "stock")}</span><br>'
+                        f'<span style="font-size:12px;color:#6E6E73;">{item.get("name", tk)[:34]}</span><br>'
+                        f'<span style="font-size:12px;font-weight:600;color:#1D1D1F;">{p_txt}</span> '
+                        f'<span style="font-size:12px;font-weight:600;color:{chg_col};">{chg_txt}</span>'
+                        f'<span style="font-size:11px;color:#86868B;">{ref_txt} · {added_txt}</span>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+                with row_c2:
+                    cat_opts = list(dict.fromkeys(store.FAVORITE_CATEGORIES + [item.get("category", "Seguimiento")]))
+                    cur_cat = item.get("category", "Seguimiento")
+                    new_c = st.selectbox(
+                        "Categoría", cat_opts,
+                        index=cat_opts.index(cur_cat),
+                        label_visibility="collapsed",
+                        key=f"fav_cat_{tk}",
+                    )
+                with row_c3:
+                    new_n = st.text_input(
+                        "Nota", value=item.get("note", ""),
+                        placeholder="Añadir nota...",
+                        label_visibility="collapsed",
+                        key=f"fav_note_{tk}",
+                    )
+                if new_c != cur_cat or new_n != item.get("note", ""):
+                    store.update_favorite(tk, category=new_c, note=new_n)
+
+                with row_c4:
+                    st.button(
+                        t("fav_analyze", LANG),
+                        key=f"fav_go_{tk}",
+                        type="primary",
+                        use_container_width=True,
+                        on_click=_navigate_to_analysis,
+                        args=(tk,),
+                    )
+                with row_c5:
+                    if st.button("🗑", key=f"fav_del_{tk}", use_container_width=True):
+                        store.remove_favorite(tk)
+                        st.rerun()
+                st.markdown("<hr style='margin:6px 0;border:none;border-top:1px solid rgba(0,0,0,0.05);'>",
+                            unsafe_allow_html=True)
+
+    section_title("Respaldo local (JSON)")
+    bc1, bc2 = st.columns(2)
+    with bc1:
+        st.download_button(
+            t("fav_export_json", LANG),
+            data=store.export_favorites_json(),
+            file_name="alpha_quant_favorites.json",
+            mime="application/json",
+            use_container_width=True,
+            key="dl_fav_json",
+        )
+    with bc2:
+        up = st.file_uploader(
+            t("fav_import_json", LANG), type=["json"],
+            label_visibility="collapsed", key="up_fav_json",
+        )
+        if up is not None:
+            merge_opt = st.checkbox("Fusionar sin duplicar", value=True, key="fav_import_merge")
+            if st.button("Importar archivo", key="btn_import_fav", use_container_width=True):
+                added, updated, err = store.import_favorites_json(up.getvalue(), merge=merge_opt)
+                if err:
+                    st.error(err)
+                else:
+                    st.success(f"Importación completada: {added} añadidos, {updated} actualizados.")
+                    st.rerun()
+
+
 def page_alerts():
     page_title(t("nav_alerts", LANG))
     alerts = store.get("alerts", {})
@@ -1941,9 +2740,11 @@ def page_alerts():
 ROUTES = {
     "individual": page_individual, "scanner": page_scanner,
     "etf": page_etf, "compare": page_compare,
-    "portfolio": page_portfolio, "alerts": page_alerts,
+    "portfolio": page_portfolio, "favorites": page_favorites,
+    "alerts": page_alerts,
 }
-ROUTES[selected_key]()
+with st.container(key=f"aq_route_{selected_key}"):
+    ROUTES[selected_key]()
 
 st.markdown("<div style='height:32px;'></div>", unsafe_allow_html=True)
 st.caption(t("disclaimer", LANG))

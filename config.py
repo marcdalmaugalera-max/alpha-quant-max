@@ -16,7 +16,10 @@ class Config:
     SCAN_DELAY_SECONDS = 0.15
     ENABLE_FALLBACK = False
     ALPHAVANTAGE_KEY = ""
-    PERSISTENCE_BACKEND = "session"
+    PERSISTENCE_BACKEND = "json"
+    FAVORITES_FILE = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "data", "favorites.json"
+    )
     FEATURE_BENCHMARK_COMPARISON = True
     FEATURE_RISK_ANALYTICS = True
     FEATURE_EXPORT = True

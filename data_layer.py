@@ -95,6 +95,98 @@ def fetch_cashflow_raw(ticker):
         return pd.DataFrame()
 
 
+CURRENCY_SYMBOLS = {
+    "USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥",
+    "CHF": "CHF ", "CAD": "C$", "AUD": "A$", "HKD": "HK$",
+}
+
+
+def normalize_statement_df(df):
+    """Normalize financial statement rows and sort date columns chronologically."""
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return pd.DataFrame()
+    clean = df.copy()
+    clean.index = [str(idx).strip() for idx in clean.index]
+    parsed_cols = pd.to_datetime(clean.columns, errors="coerce")
+    valid_mask = ~pd.isna(parsed_cols)
+    if not valid_mask.any():
+        return pd.DataFrame()
+    clean = clean.loc[:, valid_mask]
+    clean.columns = pd.DatetimeIndex(parsed_cols[valid_mask]).tz_localize(None)
+    clean = clean.loc[:, ~clean.columns.duplicated(keep="first")]
+    clean = clean.sort_index(axis=1, ascending=True)
+    for col in clean.columns:
+        clean[col] = pd.to_numeric(clean[col], errors="coerce")
+    return clean.dropna(how="all", axis=1)
+
+
+def _safe_stmt_fetch(fn):
+    try:
+        df = _with_retry(fn)
+        return normalize_statement_df(df)
+    except Exception:
+        return pd.DataFrame()
+
+
+def fetch_cashflow_statements_raw(ticker, info=None):
+    """
+    Fetch normalized annual and quarterly cash flow + income statements for a ticker.
+    Returns a controlled dictionary for ETFs/funds or network/empty data failures.
+    """
+    tk_clean = str(ticker or "").strip().upper()
+    if not tk_clean:
+        return {
+            "available": False, "reason": "empty", "currency": "USD", "symbol": "$",
+            "annual_cf": pd.DataFrame(), "quarterly_cf": pd.DataFrame(),
+            "annual_inc": pd.DataFrame(), "quarterly_inc": pd.DataFrame(),
+        }
+
+    meta = info if isinstance(info, dict) and info else fetch_info_raw(tk_clean)
+    currency = meta.get("financialCurrency") or meta.get("currency") or "USD"
+    symbol = CURRENCY_SYMBOLS.get(currency, f"{currency} ")
+    qt = str(meta.get("quoteType", "")).upper()
+    if qt in ("ETF", "MUTUALFUND", "MUTUAL FUND"):
+        return {
+            "available": False, "reason": "etf_or_fund",
+            "currency": currency, "symbol": symbol,
+            "annual_cf": pd.DataFrame(), "quarterly_cf": pd.DataFrame(),
+            "annual_inc": pd.DataFrame(), "quarterly_inc": pd.DataFrame(),
+        }
+
+    try:
+        tk_obj = yf.Ticker(tk_clean)
+        annual_cf = _safe_stmt_fetch(lambda: tk_obj.cashflow)
+        quarterly_cf = _safe_stmt_fetch(lambda: tk_obj.quarterly_cashflow)
+        annual_inc = _safe_stmt_fetch(lambda: tk_obj.income_stmt)
+        if annual_inc.empty:
+            annual_inc = _safe_stmt_fetch(lambda: tk_obj.financials)
+        quarterly_inc = _safe_stmt_fetch(lambda: tk_obj.quarterly_income_stmt)
+        if quarterly_inc.empty:
+            quarterly_inc = _safe_stmt_fetch(lambda: tk_obj.quarterly_financials)
+    except Exception:
+        return {
+            "available": False, "reason": "error",
+            "currency": currency, "symbol": symbol,
+            "annual_cf": pd.DataFrame(), "quarterly_cf": pd.DataFrame(),
+            "annual_inc": pd.DataFrame(), "quarterly_inc": pd.DataFrame(),
+        }
+
+    if annual_cf.empty and quarterly_cf.empty:
+        return {
+            "available": False, "reason": "empty",
+            "currency": currency, "symbol": symbol,
+            "annual_cf": annual_cf, "quarterly_cf": quarterly_cf,
+            "annual_inc": annual_inc, "quarterly_inc": quarterly_inc,
+        }
+
+    return {
+        "available": True, "reason": "ok",
+        "currency": currency, "symbol": symbol,
+        "annual_cf": annual_cf, "quarterly_cf": quarterly_cf,
+        "annual_inc": annual_inc, "quarterly_inc": quarterly_inc,
+    }
+
+
 def fetch_fund_extras_raw(ticker):
     out = {"holdings": [], "sectors": {}, "overview": {}, "as_of": None}
     try:
@@ -144,3 +236,20 @@ def data_freshness(hist):
         "age_hours": round(age_h, 1) if age_h is not None else None,
         "stale": age_h is not None and age_h > 96,
     }
+
+
+def fetch_quote_snapshot(ticker):
+    """Fetch lightweight latest price and 1-day percentage change from 5d history."""
+    hist = fetch_history_raw(ticker, "5d")
+    if hist.empty or "Close" not in hist.columns:
+        return {"price": None, "daily_change_pct": None}
+    closes = hist["Close"].dropna()
+    if closes.empty:
+        return {"price": None, "daily_change_pct": None}
+    price = safe_float(closes.iloc[-1], default=None)
+    chg = None
+    if len(closes) >= 2:
+        prev = safe_float(closes.iloc[-2], default=None)
+        if price is not None and prev is not None and prev > 0:
+            chg = ((price / prev) - 1.0) * 100.0
+    return {"price": price, "daily_change_pct": chg}

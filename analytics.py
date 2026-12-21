@@ -1,9 +1,11 @@
+import re
 import zlib
 import numpy as np
 import pandas as pd
 from data_layer import (
     safe_float, normalize_dividend_yield, normalize_ter, normalize_price,
     fetch_history_raw, fetch_cashflow_raw, fetch_info_raw, fetch_fund_extras_raw,
+    fetch_cashflow_statements_raw,
 )
 from config import CONFIG
 
@@ -468,4 +470,310 @@ def monte_carlo_simulation(
         "band_p90": np.percentile(paths, 90, axis=1),
         "sample_paths": paths[:, :sample_count],
         "final_ret_pct": final_ret_pct,
+    }
+
+
+def _norm_label(label):
+    return re.sub(r"[^a-z0-9]", "", str(label).lower())
+
+
+def _extract_statement_series(df, candidate_names, target_cols):
+    """Extract a numeric series aligned to target_cols using normalized row labels."""
+    out = pd.Series(np.nan, index=target_cols, dtype="float64")
+    if df is None or df.empty or len(target_cols) == 0:
+        return out
+    index_map = {}
+    for idx in df.index:
+        key = _norm_label(idx)
+        if key not in index_map:
+            index_map[key] = idx
+
+    matched_row = None
+    for cand in candidate_names:
+        key = _norm_label(cand)
+        if key in index_map:
+            matched_row = index_map[key]
+            break
+    if matched_row is None:
+        return out
+
+    row = df.loc[matched_row]
+    if isinstance(row, pd.DataFrame):
+        row = row.iloc[0]
+
+    for col in target_cols:
+        if col in row.index:
+            val = pd.to_numeric(row[col], errors="coerce")
+            out[col] = float(val) if pd.notna(val) else np.nan
+        else:
+            # Match within +/- 7 days for slight fiscal-calendar alignment differences
+            diffs = np.abs((pd.DatetimeIndex(row.index) - col).days)
+            if len(diffs) > 0 and diffs.min() <= 7:
+                nearest = row.index[int(np.argmin(diffs))]
+                val = pd.to_numeric(row[nearest], errors="coerce")
+                out[col] = float(val) if pd.notna(val) else np.nan
+    return out
+
+
+def compute_fcf_cagr(fcf_values, periods_per_year=1.0):
+    """
+    Compute FCF CAGR (%) strictly when initial and final values are > 0
+    and at least 2 valid periods exist. Returns None otherwise (never complex/NaN).
+    """
+    if fcf_values is None:
+        return None
+    s = pd.Series(fcf_values, dtype="float64").dropna()
+    if len(s) < 2:
+        return None
+    initial = float(s.iloc[0])
+    final = float(s.iloc[-1])
+    if initial <= 0.0 or final <= 0.0 or periods_per_year <= 0.0:
+        return None
+    years = (len(s) - 1) / float(periods_per_year)
+    if years <= 0.0:
+        return None
+    return float(((final / initial) ** (1.0 / years) - 1.0) * 100.0)
+
+
+def _format_period_labels(cols, frequency):
+    labels = []
+    seen = {}
+    for dt in cols:
+        if frequency == "quarterly":
+            q = ((dt.month - 1) // 3) + 1
+            base = f"{dt.year}-Q{q}"
+        else:
+            base = f"{dt.year}"
+        if base in seen:
+            base = dt.strftime("%Y-%m-%d")
+        seen[base] = True
+        labels.append(base)
+    return labels
+
+
+def _pct_change_safe(curr, prev):
+    if pd.isna(curr) or pd.isna(prev) or prev == 0.0:
+        return np.nan
+    return float(((curr - prev) / abs(prev)) * 100.0)
+
+
+def build_cashflow_table(cf_df, inc_df=None, frequency="annual"):
+    """
+    Build normalized Cash Flow metrics, YoY/QoQ % changes, TTM (if >=4 consecutive quarters),
+    and FCF CAGR from normalized chronological statement DataFrames.
+
+    Sign conventions:
+    - CFO: signed operating cash flow
+    - CapEx: positive outflow magnitude (abs(raw CapEx)), so FCF = CFO - CapEx
+    - Dividends Paid & Share Buybacks: positive outflow magnitudes
+    - Net Debt Issuance: signed net cash inflow (+) / repayment (-)
+    """
+    if cf_df is None or cf_df.empty:
+        return None
+
+    cols = list(cf_df.columns)
+    if not cols:
+        return None
+
+    cfo = _extract_statement_series(
+        cf_df,
+        ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities",
+         "Total Cash From Operating Activities"],
+        cols,
+    )
+    capex_raw = _extract_statement_series(
+        cf_df,
+        ["Capital Expenditure", "Capital Expenditures", "Purchase Of PPE"],
+        cols,
+    )
+    capex = capex_raw.abs()
+    fcf_provider = _extract_statement_series(cf_df, ["Free Cash Flow"], cols)
+    fcf = pd.Series(np.nan, index=cols, dtype="float64")
+    for c in cols:
+        if pd.notna(cfo[c]) and pd.notna(capex[c]):
+            fcf[c] = float(cfo[c] - capex[c])
+        elif pd.notna(fcf_provider[c]):
+            fcf[c] = float(fcf_provider[c])
+
+    sbc = _extract_statement_series(
+        cf_df, ["Stock Based Compensation", "Stock-Based Compensation"], cols
+    )
+    fcf_adj = pd.Series(
+        [float(fcf[c] - sbc[c]) if (pd.notna(fcf[c]) and pd.notna(sbc[c])) else np.nan
+         for c in cols],
+        index=cols, dtype="float64",
+    )
+
+    dividends = _extract_statement_series(
+        cf_df,
+        ["Cash Dividends Paid", "Common Stock Dividend Paid", "Dividends Paid"],
+        cols,
+    ).abs()
+    buybacks = _extract_statement_series(
+        cf_df,
+        ["Repurchase Of Capital Stock", "Common Stock Payments", "Repurchase Of Stock"],
+        cols,
+    ).abs()
+
+    net_debt = _extract_statement_series(
+        cf_df, ["Net Issuance Payments Of Debt", "Net Borrowings"], cols
+    )
+    if net_debt.isna().all():
+        debt_iss = _extract_statement_series(cf_df, ["Issuance Of Debt", "Long Term Debt Issuance"], cols)
+        debt_rep = _extract_statement_series(cf_df, ["Repayment Of Debt", "Long Term Debt Payments"], cols)
+        for c in cols:
+            if pd.notna(debt_iss[c]) or pd.notna(debt_rep[c]):
+                net_debt[c] = float((debt_iss[c] if pd.notna(debt_iss[c]) else 0.0)
+                                    + (debt_rep[c] if pd.notna(debt_rep[c]) else 0.0))
+
+    revenue = _extract_statement_series(
+        inc_df, ["Total Revenue", "Operating Revenue", "Revenue"], cols
+    )
+    fcf_margin = pd.Series(
+        [float((fcf[c] / revenue[c]) * 100.0)
+         if (pd.notna(fcf[c]) and pd.notna(revenue[c]) and revenue[c] > 0) else np.nan
+         for c in cols],
+        index=cols, dtype="float64",
+    )
+
+    labels = _format_period_labels(cols, frequency)
+    metric_rows = [
+        ("CFO (Flujo Operativo)", cfo),
+        ("CapEx", capex),
+        ("Free Cash Flow (FCF)", fcf),
+        ("Stock-Based Comp. (SBC)", sbc),
+        ("FCF Ajustado (FCF - SBC)", fcf_adj),
+        ("Dividendos Pagados", dividends),
+        ("Recompra de Acciones", buybacks),
+        ("Deuda Neta (Emisión/Amort.)", net_debt),
+        ("Ingresos", revenue),
+        ("Margen FCF (%)", fcf_margin),
+    ]
+
+    values_df = pd.DataFrame(
+        {lbl: [series.iloc[i] for _, series in metric_rows] for i, lbl in enumerate(labels)},
+        index=[name for name, _ in metric_rows],
+    )
+
+    # YoY (%)
+    yoy_data = {}
+    step_yoy = 1 if frequency == "annual" else 4
+    for i, lbl in enumerate(labels):
+        col_vals = []
+        for _, series in metric_rows:
+            if i >= step_yoy:
+                valid_gap = True
+                if frequency == "quarterly":
+                    days_gap = (cols[i] - cols[i - 4]).days
+                    valid_gap = 270 <= days_gap <= 460
+                val = _pct_change_safe(series.iloc[i], series.iloc[i - step_yoy]) if valid_gap else np.nan
+            else:
+                val = np.nan
+            col_vals.append(val)
+        yoy_data[lbl] = col_vals
+    yoy_df = pd.DataFrame(yoy_data, index=[name for name, _ in metric_rows])
+
+    # QoQ (%) for quarterly
+    qoq_df = None
+    if frequency == "quarterly":
+        qoq_data = {}
+        for i, lbl in enumerate(labels):
+            col_vals = []
+            for _, series in metric_rows:
+                if i >= 1 and (cols[i] - cols[i - 1]).days <= 135:
+                    val = _pct_change_safe(series.iloc[i], series.iloc[i - 1])
+                else:
+                    val = np.nan
+                col_vals.append(val)
+            qoq_data[lbl] = col_vals
+        qoq_df = pd.DataFrame(qoq_data, index=[name for name, _ in metric_rows])
+
+    # TTM column when >= 4 consecutive quarters exist
+    has_ttm = False
+    if frequency == "quarterly" and len(cols) >= 4:
+        last4 = cols[-4:]
+        gaps = [(last4[k] - last4[k - 1]).days for k in range(1, 4)]
+        if all(45 <= g <= 135 for g in gaps):
+            has_ttm = True
+            ttm_col = []
+            ttm_fcf = np.nan
+            ttm_rev = np.nan
+            for name, series in metric_rows:
+                if name == "Margen FCF (%)":
+                    val = float((ttm_fcf / ttm_rev) * 100.0) if (
+                        pd.notna(ttm_fcf) and pd.notna(ttm_rev) and ttm_rev > 0
+                    ) else np.nan
+                else:
+                    tail4 = series.iloc[-4:]
+                    val = float(tail4.sum()) if tail4.notna().all() else np.nan
+                    if name == "Free Cash Flow (FCF)":
+                        ttm_fcf = val
+                    elif name == "Ingresos":
+                        ttm_rev = val
+                ttm_col.append(val)
+            values_df["TTM"] = ttm_col
+
+    periods_per_year = 4.0 if frequency == "quarterly" else 1.0
+    fcf_cagr = compute_fcf_cagr(fcf.values, periods_per_year=periods_per_year)
+
+    valid_fcf = fcf.dropna()
+    latest_fcf = float(valid_fcf.iloc[-1]) if not valid_fcf.empty else None
+    prev_fcf = float(valid_fcf.iloc[-2]) if len(valid_fcf) >= 2 else None
+    fcf_trend_positive = (
+        (latest_fcf is not None and latest_fcf > 0 and (prev_fcf is None or latest_fcf >= prev_fcf * 0.95))
+    )
+    valid_margin = fcf_margin.dropna()
+    latest_margin = float(valid_margin.iloc[-1]) if not valid_margin.empty else None
+
+    return {
+        "frequency": frequency,
+        "periods": list(values_df.columns),
+        "raw_periods": labels,
+        "values_df": values_df,
+        "yoy_df": yoy_df,
+        "qoq_df": qoq_df,
+        "has_ttm": has_ttm,
+        "fcf_cagr_pct": fcf_cagr,
+        "latest_fcf": latest_fcf,
+        "latest_fcf_margin_pct": latest_margin,
+        "fcf_trend_positive": fcf_trend_positive,
+    }
+
+
+def analyze_cashflow(ticker, info=None):
+    """Fetch and compute full annual and quarterly Cash Flow analysis for a ticker."""
+    raw = fetch_cashflow_statements_raw(ticker, info=info)
+    if not raw.get("available"):
+        return {
+            "available": False,
+            "reason": raw.get("reason", "empty"),
+            "currency": raw.get("currency", "USD"),
+            "symbol": raw.get("symbol", "$"),
+            "annual": None,
+            "quarterly": None,
+        }
+
+    annual = build_cashflow_table(
+        raw.get("annual_cf"), raw.get("annual_inc"), frequency="annual"
+    )
+    quarterly = build_cashflow_table(
+        raw.get("quarterly_cf"), raw.get("quarterly_inc"), frequency="quarterly"
+    )
+    if annual is None and quarterly is None:
+        return {
+            "available": False,
+            "reason": "empty",
+            "currency": raw.get("currency", "USD"),
+            "symbol": raw.get("symbol", "$"),
+            "annual": None,
+            "quarterly": None,
+        }
+
+    return {
+        "available": True,
+        "reason": "ok",
+        "currency": raw.get("currency", "USD"),
+        "symbol": raw.get("symbol", "$"),
+        "annual": annual,
+        "quarterly": quarterly,
     }

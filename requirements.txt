@@ -3,3 +3,9 @@ yfinance>=0.2.40
 pandas>=2.0.0
 numpy>=1.24.0
 plotly>=5.18.0
+scipy>=1.11.0
+scikit-learn>=1.5.0
+hmmlearn>=0.3.2
+# Optional native boosters (require OpenMP / libomp on macOS: `brew install libomp`):
+# lightgbm>=4.5.0
+# xgboost>=2.1.0
